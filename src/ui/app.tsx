@@ -24,6 +24,7 @@ import { invalidate } from '../state/store.js'
 import { refreshScanConfig, useScanConfig } from '../state/scan-config.js'
 import { reportLeadPhrase, scanAllowance, scanAllowanceDetail, type ScanConfig } from '../lib/scan-allowance.js'
 import { normalizeDomainArg } from '../lib/domain.js'
+import { friendlyErrorLine } from '../lib/errors.js'
 import { localUsage, runLocalCommand, UsageError } from '../commands/local.js'
 
 /**
@@ -56,6 +57,7 @@ function commandList(cfg: ScanConfig): Array<[string, string]> {
   ['snippet <product>', 'show the analytics tag + excluded paths'],
   ['exclude <product> <paths…>', 'replace the excluded pages board ("none" clears)'],
   ['subscription', 'plan, status and usage meters'],
+  ['menu', 'reopen the startup menu'],
   ['login', 'sign in via the browser (OAuth)'],
   ['logout', 'revoke + forget this session'],
   ['clear', 'clear the screen history'],
@@ -262,10 +264,11 @@ export function App(): React.ReactElement {
   const pushResult = useCallback((result: ActionResult) => push(<ActionView result={result} />), [push])
   const pushError = useCallback(
     (e: unknown) => {
-      const msg = e instanceof Error ? e.message : String(e)
+      // One bounded line — transport errors carry multi-line JSON-RPC blobs
+      // that would otherwise be dumped verbatim into the history.
       push(
         <Text color="red">
-          {'  '}✗ {msg}
+          {'  '}✗ {friendlyErrorLine(e)}
         </Text>,
       )
     },
@@ -326,7 +329,7 @@ export function App(): React.ReactElement {
           setLoginError('session expired — sign in again')
           return
         }
-        setSubError(e instanceof Error ? e.message : String(e))
+        setSubError(friendlyErrorLine(e))
       }
       try {
         const statuses = await api.fetchProductStatuses()
@@ -466,6 +469,10 @@ export function App(): React.ReactElement {
           case 'help':
             push(<HelpBlock commands={commands} />)
             break
+          case 'menu':
+            // Reopen the startup menu — every dismissal is reversible.
+            setShowWelcome(true)
+            break
           case 'clear':
             setHistory([])
             break
@@ -524,9 +531,17 @@ export function App(): React.ReactElement {
           case 'products':
             pushResult(await actions.productsAction())
             break
-          case 'subscription':
-            pushResult(await actions.subscriptionAction())
+          case 'subscription': {
+            const result = await actions.subscriptionAction()
+            pushResult(result)
+            // The header's plan/usage line re-reads and any boot-time error
+            // clears — /subscription is the retry door for both.
+            if (result.kind === 'subscription') {
+              setSubscription(result.subscription)
+              setSubError(null)
+            }
             break
+          }
           case 'open': {
             const product = await resolveOrUsage(cmd, args)
             if (product) setPane({ key: product.productKey, title: product.title })
@@ -710,6 +725,7 @@ export function App(): React.ReactElement {
                         setAskDomain(false)
                         dispatch(() => pushFreeScan(domain, true))
                       }}
+                      onCancel={() => setAskDomain(false)}
                     />
                   </Box>
                 </>
@@ -730,7 +746,9 @@ export function App(): React.ReactElement {
                   {!loggingIn && !busy && !preauthResult ? (
                     signedOutHelp ? (
                       <Box flexDirection="column">
-                        <HelpBlock commands={commands} />
+                        {/* /menu reopens the SIGNED-IN startup menu — there is
+                            no prompt here to run it from, so don't advertise it. */}
+                        <HelpBlock commands={commands.filter(([c]) => c !== 'menu')} />
                         <Text dimColor>{'  '}esc or pick back to return to the menu</Text>
                         <Box marginTop={1}>
                           <SelectMenu
@@ -837,7 +855,12 @@ export function App(): React.ReactElement {
                 })
               } else dispatch(() => runCommand(cmd))
             }}
-            onSkip={() => setShowWelcome(false)}
+            onSkip={() => {
+              setShowWelcome(false)
+              // Landing at the bare prompt orients itself — no guessing the
+              // slash convention after stepping out of the menu.
+              push(<Text dimColor>{'  '}commands start with / — try /help</Text>)
+            }}
           />
         </Box>
       ) : (
@@ -916,11 +939,15 @@ function SelectMenu({
   items,
   onSelect,
   onEscape,
+  escapeHint,
   active = true,
 }: {
   items: SelectItem[]
   onSelect: (item: SelectItem) => void
   onEscape?: () => void
+  /** Footer wording for the escape handler — must match what esc actually
+   *  does here ('esc back' when it returns, 'esc skip' when it dismisses). */
+  escapeHint?: string
   active?: boolean
 }) {
   const [idx, setIdx] = useState(0)
@@ -965,7 +992,7 @@ function SelectMenu({
         </Text>
       ))}
       <Box marginTop={1}>
-        <Text dimColor>{'  '}↑↓ move · enter select · 1-{Math.min(9, items.length)} quick-pick{onEscape ? ' · esc back' : ''}</Text>
+        <Text dimColor>{'  '}↑↓ move · enter select · 1-{Math.min(9, items.length)} quick-pick{onEscape ? ` · ${escapeHint ?? 'esc back'}` : ''}</Text>
       </Box>
     </Box>
   )
@@ -992,22 +1019,28 @@ function WelcomeScreen({
       .then((s) => {
         if (alive) setStatuses(s)
       })
-      .catch((e) => {
-        if (alive) setPickError(e instanceof Error ? e.message : String(e))
-      })
+        .catch((e) => {
+          if (alive) setPickError(friendlyErrorLine(e))
+        })
     return () => {
       alive = false
     }
   }, [mode, statuses])
 
   if (mode === 'pick') {
+    // 'back' means back — to the menu, never past it to the prompt. Clearing
+    // pickError lets a re-entry re-fetch statuses instead of barking stale.
+    const backToMenu = () => {
+      setMode('menu')
+      setPickError(null)
+    }
     if (pickError) {
       return (
         <Box flexDirection="column">
           <Text color="red">{'  '}✗ {pickError}</Text>
           <Text dimColor>{'  '}press esc to go back</Text>
           <Box marginTop={1}>
-            <SelectMenu items={[{ label: 'back', value: 'back' }]} onSelect={onSkip} onEscape={onSkip} />
+            <SelectMenu items={[{ label: 'back', value: 'back' }]} onSelect={backToMenu} onEscape={backToMenu} />
           </Box>
         </Box>
       )
@@ -1018,7 +1051,7 @@ function WelcomeScreen({
         <Box flexDirection="column">
           <Text dimColor>{'  '}no products yet — add one with /add &lt;url&gt;</Text>
           <Box marginTop={1}>
-            <SelectMenu items={[{ label: 'back', value: 'back' }]} onSelect={onSkip} onEscape={onSkip} />
+            <SelectMenu items={[{ label: 'back', value: 'back' }]} onSelect={backToMenu} onEscape={backToMenu} />
           </Box>
         </Box>
       )
@@ -1059,8 +1092,9 @@ function WelcomeScreen({
         onCommand(item.value)
       }}
       onEscape={onSkip}
+      escapeHint="esc skip"
     />
-  )
+  );
 }
 
 /**
@@ -1102,7 +1136,9 @@ function DomainInput({ onSubmit, onCancel }: { onSubmit: (domain: string) => voi
         {value}
         <Text inverse> </Text>
       </Text>
-      <Text dimColor>{'  '}e.g. example.com · enter runs · esc back</Text>
+      <Text dimColor>
+        {'  '}e.g. example.com · enter runs{onCancel ? ' · esc back' : ''}
+      </Text>
       <Box marginTop={1} flexDirection="column">
         <Text dimColor>{'  '}your device id carries the free quota — {scanAllowance(scanCfg)}, then reads stay free</Text>
         <Text dimColor>{'  '}signed-in beta testers scan without a limit</Text>

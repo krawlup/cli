@@ -4,6 +4,32 @@ All notable changes to `@krawlup/cli` are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/) and the package
 uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- **`/menu`** reopens the startup menu from the prompt — every
+  dismissal is now reversible (argv `krawlup menu` explains it's
+  interactive-only).
+
+### Fixed
+
+- **Honest escape labels.** The startup menu's footer said `esc back`
+  on first landing, where esc actually skips forward to the prompt —
+  it now reads `esc skip`, and skipping pushes
+  `commands start with / — try /help` so the bare prompt orients
+  itself. The pre-auth `domain>` prompt promised `esc back` without
+  wiring one (esc was inert); it now returns to the menu. Pick-mode
+  error/empty `back` returns to the menu instead of jumping past it
+  to the prompt.
+- **Friendly, bounded error lines.** Transport failures no longer
+  dump multi-line JSON-RPC blobs into the header or history: every
+  human surface shows one line, and the known gateway refusal is
+  named — `krawlup.com refused the API request (HTTP 406) —
+  /subscription to retry`. Raw messages stay on argv/`--json`.
+- **`/subscription` is the retry door**: on success it re-reads the
+  header's plan/usage line and clears a boot-time load error.
+
 ## 1.2.2 - 2026-11-03
 
 ### Added

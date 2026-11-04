@@ -146,6 +146,11 @@ async function argvMode(): Promise<void> {
         await refreshScanConfig()
         console.log(helpText(scanConfig.get()))
         return
+      case 'menu':
+        // /menu is a TUI command — argv mode has no menu to reopen.
+        console.error('menu is interactive — run krawlup with no arguments')
+        process.exitCode = 2
+        return
       case 'login': {
         const outOn = colorEnabled()
         const out = await runLogin({
