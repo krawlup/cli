@@ -30,6 +30,7 @@ import {
   runLocalCommand,
   UsageError,
 } from './commands/local.js'
+import { runUtmCommand, utmUsage } from './commands/utm.js'
 import type { PublicScanState } from './api/public-scan.js'
 
 const LOCAL_HELP_BLOCK = `
@@ -48,6 +49,7 @@ const LOCAL_HELP_BLOCK = `
   krawlup links <url>           broken links, redirect chains, mixed content
   krawlup og <url>              social-card lint (what X/Slack will show)
   krawlup diff <url>            snapshot a page; next run reports the drift
+  krawlup utm …                 free UTM link builder (no API — see krawlup utm --help)
 `
 
 const argv = process.argv.slice(2)
@@ -76,6 +78,7 @@ function helpText(cfg: ScanConfig): string {
   krawlup logout           revoke + forget this session
   krawlup report <domain>  ${reportLead}, no login (${allowance}; --md for markdown)
                            signed-in beta testers scan without a limit
+  krawlup utm …            build campaign URLs (free, no login — krawlup utm --help)
 
   krawlup overview [range] [sort]     portfolio table
   krawlup products                    list products
@@ -274,6 +277,15 @@ async function argvMode(): Promise<void> {
         else if (argv.includes('--md')) console.log(renderLocalMarkdown(result))
         else console.log(renderLocalText(result))
         process.exitCode = result.exit
+        return
+      }
+      case 'utm': {
+        if (args.includes('--help') || args.includes('-h')) {
+          console.log(utmUsage())
+          return
+        }
+        const out = await runUtmCommand(args, wantsJson)
+        process.exitCode = out.exit
         return
       }
       default:

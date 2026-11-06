@@ -163,6 +163,26 @@ What each one is for:
 seconds. Every verdict is tri-state: something that could not be measured
 (blocked fetch, DNS failure) reports as *unknown*, never as a pass or a fail.
 
+## Free UTM builder (no account, no API)
+
+Same rules as the browser [free UTM builder](https://krawlup.com/utm-builder): required `utm_source`, `utm_medium`, `utm_campaign`; optional `utm_term` and `utm_content`; existing non-`utm_*` query params are kept and any old `utm_*` params are replaced.
+
+```bash
+# Single tagged URL (prints the final link; hints on stderr if values have spaces or capitals)
+krawlup utm --url example.com/landing --source newsletter --medium email --campaign spring_launch
+
+# Machine-readable
+krawlup utm --json --url https://example.com --source g --medium cpc --campaign sale
+
+# Bulk: JSON array or NDJSON on stdin — JSON array of { ok, url } | { ok, error }; exit 0
+echo '[{"url":"https://a.com","source":"x","medium":"email","campaign":"l"}]' | krawlup utm --bulk --json
+
+# Bulk CSV (successful rows only)
+echo '[{"url":"https://a.com","source":"x","medium":"email","campaign":"l"}]' | krawlup utm --bulk --csv
+
+krawlup utm --help
+```
+
 ## Login
 
 `krawlup login` (or `npx @krawlup/cli login`) opens your browser: you approve the **Krawlup TUI**
@@ -187,6 +207,7 @@ krawlup insights myapp.com
 krawlup analytics myapp.com 30d --json
 krawlup scan myapp.com
 krawlup report example.com        # the free one — no login needed
+krawlup utm --url example.com --source n --medium email --campaign march --json
 
 # Or directly with npx / bunx:
 npx @krawlup/cli overview

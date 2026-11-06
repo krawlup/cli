@@ -6,8 +6,14 @@ uses [semantic versioning](https://semver.org/).
 
 ## Unreleased
 
+## 1.3.0 - 2026-11-07
+
 ### Added
 
+- **`krawlup utm`** — free UTM campaign URL builder (parity with
+  [krawlup.com/utm-builder](https://krawlup.com/utm-builder)): single
+  link from flags, bulk from stdin (JSON array or NDJSON), `--json` and
+  `--csv`; no API calls.
 - **`/menu`** reopens the startup menu from the prompt — every
   dismissal is now reversible (argv `krawlup menu` explains it's
   interactive-only).
