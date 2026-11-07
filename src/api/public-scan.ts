@@ -269,6 +269,8 @@ export interface PublicReportPayload {
   category?: string | null
   /** Ahrefs Domain Rating — null until a real value exists (never a fabricated zero). */
   dr?: { value: number | null; prevValue: number | null; checkedAt?: string | null } | null
+  /** Ahrefs next-gen DR (endpoint version=dr4) — same shape and null rule as dr. */
+  dr4?: { value: number | null; prevValue: number | null; checkedAt?: string | null } | null
   /** OpenPageRank authority read (score, global rank, referring domains). */
   opr?: { score: number | null; rank: number | null; referringDomains: number | null; checkedAt?: string | null } | null
   /** Cross-provider findings the page lists as "Open findings" (status-chipped). */

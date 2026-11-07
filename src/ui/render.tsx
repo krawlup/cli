@@ -212,9 +212,9 @@ function InsightsBlock({ productKey, insights, fixCards, fixCardsNote }: { produ
       <CroBlock cro={insights?.cro ?? null} />
       <MobileBlock mobile={insights?.mobile ?? null} />
       <CruxRows crux={insights?.crux ?? null} />
-      {insights?.dr || insights?.opr ? (
+      {insights?.dr || insights?.dr4 || insights?.opr ? (
         <Section title="Authority">
-          <AuthorityRows dr={insights?.dr ?? null} opr={insights?.opr ?? null} />
+          <AuthorityRows dr={insights?.dr ?? null} dr4={insights?.dr4 ?? null} opr={insights?.opr ?? null} />
         </Section>
       ) : null}
       <SeoCrawlBlock seoCrawl={insights?.seoCrawl ?? null} />
