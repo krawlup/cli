@@ -263,7 +263,7 @@ export function PublicReportBlock({ domain, report }: { domain: string; report: 
           )}
         </Text>
         <TrustRows site={report.site ?? null} linkPreview={report.linkPreview ?? null} />
-        <AuthorityRows dr={report.dr ?? null} opr={report.opr ?? null} />
+        <AuthorityRows dr={report.dr ?? null} dr4={report.dr4 ?? null} opr={report.opr ?? null} />
         {lighthouseLine ? (
           <Text>
             {'  '}

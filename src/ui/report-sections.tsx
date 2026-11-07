@@ -242,8 +242,9 @@ export function TrustRows({ site, linkPreview }: { site: SiteWire | null | undef
 }
 
 /** Authority rows — Ahrefs DR (integer convention, delta only from a real
- *  previous value) and the OpenPageRank line. */
-export function AuthorityRows({ dr, opr }: { dr: DrWire | null | undefined; opr: OprWire | null | undefined }) {
+ *  previous value), the next-gen DR4 when a scan stored one, and the
+ *  OpenPageRank line. */
+export function AuthorityRows({ dr, dr4, opr }: { dr: DrWire | null | undefined; dr4?: DrWire | null | undefined; opr: OprWire | null | undefined }) {
   const oprBits: string[] = []
   if (opr?.score != null) oprBits.push(Number(opr.score).toFixed(1))
   if (opr?.rank != null) oprBits.push(`global rank #${Number(opr.rank).toLocaleString('en-US')}`)
@@ -266,6 +267,25 @@ export function AuthorityRows({ dr, opr }: { dr: DrWire | null | undefined; opr:
           <Text dimColor>Not checked</Text>
         )}
       </Text>
+      {dr4?.value != null ? (
+        <Text>
+          {'  '}
+          <Text dimColor>{'DR4 (next-gen)'.padEnd(17)}</Text>
+          <Text bold color={scoreColor(Math.round(dr4.value))}>
+            {Math.round(dr4.value)}
+            {dr?.value != null && Math.round(dr4.value) !== Math.round(dr.value) ? (
+              <Text color={Math.round(dr4.value) >= Math.round(dr.value) ? 'green' : '#f59e0b'} bold={false}>
+                {` ${Math.round(dr4.value) >= Math.round(dr.value) ? '▲' : '▼'} ${Math.abs(Math.round(dr4.value) - Math.round(dr.value))} vs DR`}
+              </Text>
+            ) : null}
+            {dr4.prevValue != null && Math.round(dr4.value) !== Math.round(dr4.prevValue) ? (
+              <Text color={Math.round(dr4.value) >= Math.round(dr4.prevValue) ? 'green' : '#f59e0b'} bold={false}>
+                {` ${Math.round(dr4.value) >= Math.round(dr4.prevValue) ? '▲' : '▼'} ${Math.abs(Math.round(dr4.value) - Math.round(dr4.prevValue))} last week`}
+              </Text>
+            ) : null}
+          </Text>
+        </Text>
+      ) : null}
       {oprBits.length ? (
         <Text>
           {'  '}
