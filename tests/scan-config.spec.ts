@@ -103,7 +103,7 @@ describe('allowance state', () => {
   })
 
   it('reports beta testers as unlimited when a session is present', async () => {
-    setSession({ kind: 'oauth', api: baseUrl, accessToken: 'tok', refreshToken: 'ref', expiresAt: Date.now() + 3_600_000, clientId: 'krawlup-cli' })
+    await setSession({ kind: 'oauth', api: baseUrl, accessToken: 'tok', refreshToken: 'ref', expiresAt: Date.now() + 3_600_000, clientId: 'krawlup-cli' })
     reply = () => ({
       status: 200,
       body: { cliScansPerMonth: 0, webScansPerMonth: 2, pageSpeedChecksPerDay: 1, betaUnlimited: true, signedIn: true },

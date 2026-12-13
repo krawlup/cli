@@ -17,6 +17,24 @@ uses [semantic versioning](https://semver.org/).
   trials, introductory offers, and grace periods; existing wallet credits do
   not expire. See the README's Coding agent guide for setup, privacy, and limits.
 
+### Fixed
+
+- Concurrent CLI sessions coordinate token refresh. A stale process cannot
+  overwrite another login or log it out. Update all terminals using the same
+  home directory to benefit from this protection.
+- Forge honors explicit spending consent and direct API routes. OpenCode Go
+  respects the selected reasoning level and reports truncated output.
+- Diff reviews exclude private and linked files. Cancelling a permission
+  prompt stops the pending action.
+
+### Documentation
+
+- Expanded the README's coding-agent guide with a beginner first run, a
+  Forge versus OpenCode Go comparison, provider setup and example commands,
+  and a plain-language explanation of what project context is sent to each
+  provider and what is stored locally. See the full
+  [CLI agent guide](https://krawlup.com/docs#cli-agent).
+
 ## 1.3.0 - 2026-11-07
 
 ### Added

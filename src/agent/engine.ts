@@ -108,9 +108,13 @@ function cleanResult(output: string): string {
 }
 
 function authorize(settings: RunSettings, routine: boolean): Approval {
-  return (description) => settings.permissions === 'full-access' || (routine && settings.permissions === 'autonomous')
-    ? Promise.resolve(true)
-    : settings.approve(description)
+  return async (description) => {
+    settings.signal?.throwIfAborted()
+    const allowed = settings.permissions === 'full-access' || (routine && settings.permissions === 'autonomous')
+      || await settings.approve(description)
+    settings.signal?.throwIfAborted()
+    return allowed
+  }
 }
 
 export async function runAgent(prompt: string, settings: RunSettings): Promise<AgentAnswer> {

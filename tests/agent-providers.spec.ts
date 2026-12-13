@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { goBase, goModels, goRequest, readGoStream } from '../src/agent/providers.js'
+import { forgeUrl, goBase, goModels, goRequest, readGoStream } from '../src/agent/providers.js'
 const sample = { id: 'test', limit: { context: 128000, output: 4000 }, type: 'chat' }
 const tools = { supported: true }
 const reasoning = { supported: true, effort: ['low', 'medium'] }
@@ -11,6 +11,13 @@ const turn = {
   messages: [{ role: 'user' as const, content: 'hello' }],
   maxOutputTokens: 8000,
 }
+describe('Forge routes', () => {
+  it('uses root-mounted routes on the API origin and legacy routes through the site', () => {
+    expect(forgeUrl('https://api.krawlup.com/', 'config')).toBe('https://api.krawlup.com/agent/v1/config')
+    expect(forgeUrl('https://krawlup.com/', 'config')).toBe('https://krawlup.com/api/agent/v1/config')
+  })
+})
+
 describe('OpenCode Go', () => {
   it('reads model-specific efforts, rejects unsupported choices and limits output', () => {
     const list = goModels(
@@ -55,5 +62,14 @@ describe('OpenCode Go', () => {
     )
     expect(result).toEqual({ text: 'hello', inputTokens: 27, outputTokens: 10, credits: 0 })
     await expect(readGoStream(new Response('data: {"delta":{"text":"partial"}}\n'), () => {})).rejects.toThrow()
+  })
+  it('rejects output capped by either chat completions or Messages even if text was received', async () => {
+    for (const terminal of [
+      'data: {"choices":[{"finish_reason":"length"}]}\n\ndata: [DONE]\n',
+      'data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n\ndata: {"type":"message_stop"}\n',
+    ]) {
+      const body = new Response('data: {"delta":{"text":"partial"}}\n\n' + terminal)
+      await expect(readGoStream(body, () => {})).rejects.toThrow('output limit')
+    }
   })
 })

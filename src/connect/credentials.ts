@@ -5,10 +5,12 @@
  * except to the API's token endpoint. KRAWLUP_API env moves the API base —
  * that is how a dev API is targeted without touching the stored session.
  */
-import { chmod, mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { lock } from 'proper-lockfile'
 
 export interface OAuthSession {
   kind: 'oauth'
@@ -18,6 +20,7 @@ export interface OAuthSession {
   /** epoch ms — refreshed access tokens move this forward */
   expiresAt: number
   clientId: string
+  sessionId?: string
 }
 
 export interface KeySession {
@@ -60,6 +63,10 @@ export function loadSession(): Session | null {
     assertApiBase(api)
     return { kind: 'key', api, key: envKey }
   }
+  return loadStoredSession()
+}
+
+export function loadStoredSession(): OAuthSession | null {
   try {
     const raw = JSON.parse(readFileSync(sessionFile(), 'utf8')) as Partial<OAuthSession>
     if (raw.kind === 'oauth' && typeof raw.accessToken === 'string' && typeof raw.refreshToken === 'string' && raw.api) {
@@ -71,6 +78,8 @@ export function loadSession(): Session | null {
         refreshToken: raw.refreshToken,
         expiresAt: typeof raw.expiresAt === 'number' ? raw.expiresAt : 0,
         clientId: typeof raw.clientId === 'string' ? raw.clientId : '',
+        sessionId: typeof raw.sessionId === 'string' ? raw.sessionId :
+          createHash('sha256').update('legacy-login\0').update(raw.refreshToken).digest('hex'),
       }
     }
   } catch {
@@ -79,15 +88,46 @@ export function loadSession(): Session | null {
   return null
 }
 
-export async function saveSession(session: Session): Promise<void> {
+// Serialize login, logout and the entire read/rotate/write cycle. The lease
+// extends past the bounded discovery and refresh calls, including a process
+// that temporarily stalls. A crashed owner's lock expires automatically.
+export async function withSessionLock<T>(operation: (assertHeld: () => void) => Promise<T>): Promise<T> {
   const file = sessionFile()
-  await mkdir(join(file, '..'), { recursive: true })
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+  let compromised: Error | undefined
+  const release = await lock(file, {
+    realpath: false,
+    stale: 120_000,
+    update: 10_000,
+    retries: { retries: 120, factor: 1, minTimeout: 250, maxTimeout: 250 },
+    onCompromised: (error) => { compromised = error },
+  }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ELOCKED') throw new Error('Another CLI process is updating your sign-in. Try again shortly.')
+    throw error
+  })
+  const deadline = performance.now() + 60_000
+  try {
+    return await operation(() => {
+      if (compromised || performance.now() >= deadline) throw new Error('The session update expired. Try again.')
+    })
+  } finally {
+    if (!compromised) await release()
+  }
+}
+
+export async function saveSession(session: Session, beforeCommit?: () => void): Promise<void> {
+  const file = sessionFile()
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 })
   // Atomic write: a crash mid-write must not truncate the only copy of the
   // rotating refresh token — rename() replaces the file in one step.
-  const tmp = `${file}.tmp`
-  await writeFile(tmp, `${JSON.stringify(session, null, 2)}\n`, { mode: 0o600 })
-  await chmod(tmp, 0o600).catch(() => {})
-  await rename(tmp, file)
+  const tmp = `${file}.${randomUUID()}.tmp`
+  try {
+    await writeFile(tmp, `${JSON.stringify(session, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
+    beforeCommit?.()
+    await rename(tmp, file)
+  } finally {
+    await unlink(tmp).catch(() => {})
+  }
 }
 
 export function sessionPath(): string {
@@ -95,5 +135,7 @@ export function sessionPath(): string {
 }
 
 export async function forgetSession(): Promise<void> {
-  await unlink(sessionFile()).catch(() => {})
+  await unlink(sessionFile()).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error
+  })
 }

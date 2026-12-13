@@ -370,7 +370,10 @@ class AgentTerminal {
           ? `Model ${current} is unavailable. Use /model to choose another model.`
           : 'This provider has no available models.',
       )
-    if (!current && this.conversation.provider === 'opencode-go') this.restoreGo(selected.id)
+    if (!current && this.conversation.provider === 'opencode-go') {
+      this.conversation.model = selected.id
+      this.conversation.effort ??= preferences()['effort:' + selected.id] || undefined
+    }
     return selected
   }
 
@@ -513,12 +516,17 @@ class AgentTerminal {
         if (action === 'connect') {
           const key = (await this.terminal!.question('OpenCode Go API key: ', true)).trim()
           if (!key) break
+          if (process.env.OPENCODE_GO_API_KEY?.trim()) {
+            throw new Error('Unset OPENCODE_GO_API_KEY before connecting a different OpenCode Go key.')
+          }
           await connectGo(key)
         }
         if (action === 'disconnect') {
           await connectGo('')
           this.catalog = undefined
-          print('OpenCode Go disconnected.')
+          print(process.env.OPENCODE_GO_API_KEY?.trim()
+            ? 'Saved OpenCode Go key removed. OPENCODE_GO_API_KEY still supplies the active key.'
+            : 'OpenCode Go disconnected.')
           break
         }
         if (

@@ -6,8 +6,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { randomUUID } from 'node:crypto'
 import ignore, { type Ignore } from 'ignore'
 
-const PRIVATE = /^(?:\.env(?:\..*)?|env\.(?:local|production|development)|\.git|\.hg|\.svn|\.ssh|\.aws|\.azure|\.gnupg|\.kube|\.docker|\.config|\.krawlup|\.codex|\.netrc|\.npmrc|\.pypirc|\.git-credentials|id_(?:rsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore)|(?:credentials|secrets?|service[-_]?account)(?:\..+)?|[^/]*secret[-_](?:key|token)[^/]*)$/i
+const PRIVATE = /^(?:\.env(?:\..*)?|\.envrc|env\.(?:local|production|development)|\.git|\.hg|\.svn|\.ssh|\.aws|\.azure|\.gnupg|\.kube|\.docker|\.config|\.krawlup|\.krawlup-write-.*|\.codex|\.netrc|\.npmrc|\.pypirc|\.git-credentials|id_(?:rsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|tfstate(?:\.backup)?)|(?:credentials|secrets?|service[-_]?account)(?:\..+)?|[^/]*secret[-_](?:key|token)[^/]*)$/i
 const GENERATED = new Set(['node_modules', 'vendor', 'dist', 'build', 'out', 'target', 'coverage', '__pycache__', '.venv', '.next', '.nuxt', '.output', '.cache'])
+const INVALID_PATH_CHAR = /[\\\u0000-\u001f\u007f]/
 const MAX_FILE = 256 * 1024
 const MAX_WRITE = 128 * 1024
 const MAX_OUTPUT = 16_000
@@ -29,7 +30,7 @@ function privatePath(path: string): boolean {
 
 function validatePath(path: string): string[] {
   const parts = path.split('/')
-  if (path.length > 1_024 || isAbsolute(path) || /[\\\u0000-\u001f\u007f]/.test(path) || parts.some((part) => !part || part === '.' || part === '..' || privatePath(part))) {
+  if (path.length > 1_024 || isAbsolute(path) || INVALID_PATH_CHAR.test(path) || parts.some((part) => !part || part === '.' || part === '..' || privatePath(part))) {
     throw new Error('Use a relative project path outside private and generated directories.')
   }
   return parts
@@ -190,10 +191,10 @@ async function* files(root: string, directory: string): AsyncGenerator<string> {
     })
     for (const entry of entries) {
       if (visited++ >= MAX_WALK) return
-      if (privatePath(entry.name) || entry.isSymbolicLink()) continue
+      if (privatePath(entry.name) || INVALID_PATH_CHAR.test(entry.name) || entry.isSymbolicLink()) continue
       const path = join(current, entry.name)
       const name = relative(root, path).split(sep).join('/')
-      if (await policy.isIgnored(name, entry.isDirectory())) continue
+      if (name.length > 1_024 || await policy.isIgnored(name, entry.isDirectory())) continue
       if (entry.isDirectory()) pending.push(path)
       else if (entry.isFile()) yield name
     }
@@ -385,7 +386,7 @@ export class Workspace {
   }
 
   isSensitiveEdit(path: string): boolean {
-    return path.startsWith('.') || EXECUTION_CONFIG.test(basename(path))
+    return path.split('/').some((part) => part.startsWith('.')) || EXECUTION_CONFIG.test(basename(path))
   }
 
   isRoutine(_command: string, _args: string[]): boolean {
@@ -406,14 +407,24 @@ export class Workspace {
     // applies to Git output as to individual file reads.
     const git = ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', '--literal-pathspecs']
     const options = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames']
-    const stagedAndUnstaged = await this.run('git', [...git, ...options, '--name-only', '-z', 'HEAD', '--', '.'], signal)
+    if (await realpath(this.root) !== this.root) throw new Error('The project root changed during this session.')
+    const stagedAndUnstaged = await this.run('git', [...git, ...options, '--raw', '-z', 'HEAD', '--', '.'], signal)
     if (!stagedAndUnstaged.startsWith('Exit 0\n')) return stagedAndUnstaged
     const names = stagedAndUnstaged.slice('Exit 0\n'.length).split('\0').slice(0, -1)
     const policy = new IgnorePolicy(this.root)
     const readable: string[] = []
-    for (const name of names) {
+    for (let index = 0; index + 1 < names.length; index += 2) {
+      const [metadata, name] = names.slice(index, index + 2)
+      // Git's raw entries include both modes. Exclude links and submodule paths
+      // before Git reads content from either the current tree or HEAD.
+      if (!/^:(?:000000|100644|100755) (?:000000|100644|100755) /.test(metadata)) continue
       try {
-        if (!await policy.isIgnored(name)) readable.push(name)
+        if (await policy.isIgnored(name)) continue
+        const info = await checkedPath(this.root, name).then(lstat).catch((error) => {
+          if (isMissing(error)) return null
+          throw error
+        })
+        if (!info || (info.isFile() && info.nlink === 1)) readable.push(name)
       } catch {
         // Path and ignore-rule loading failures leave the file outside the diff.
       }

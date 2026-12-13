@@ -73,6 +73,19 @@ describe('coding agent loop', () => {
     expect(vi.mocked(complete).mock.calls[1][3].messages.at(-1)?.content).toContain('Permission declined')
   })
 
+  it('does not write if the task aborts as an approval returns', async () => {
+    const controller = new AbortController()
+    settings.signal = controller.signal
+    settings.permissions = 'ask-always'
+    settings.approve = async () => {
+      controller.abort()
+      return true
+    }
+    vi.mocked(complete).mockResolvedValueOnce(respond(edit))
+    await expect(runAgent('Perform the edit', settings)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(await readFile(join(root, 'file.txt'), 'utf8')).toBe('before')
+  })
+
   it('shares task IDs and the task credit cap across calls and blocks nested delegation', async () => {
     settings.helpers = 2
     settings.budget = 3
