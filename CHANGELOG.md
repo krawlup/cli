@@ -4,7 +4,18 @@ All notable changes to `@krawlup/cli` are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/) and the package
 uses [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 1.4.0
+
+### Added
+
+- **Terminal coding agent (Agent V1).** Adds interactive and one-shot `agent`,
+  `ask`, `plan`, and `fix` commands; read-only review and command-based verification;
+  Krawlup Forge and direct OpenCode Go providers; local project sessions;
+  permission controls, Forge budgets, usage and wallet commands, optional
+  read-only helper agents, and configurable per-model context compaction.
+  Forge requires an eligible paid monthly or yearly subscription, excluding
+  trials, introductory offers, and grace periods; existing wallet credits do
+  not expire. See the README's Coding agent guide for setup, privacy, and limits.
 
 ## 1.3.0 - 2026-11-07
 
