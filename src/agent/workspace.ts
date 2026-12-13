@@ -3,7 +3,7 @@ import { constants } from 'node:fs'
 import { lstat, open, realpath, readdir, rename, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import ignore, { type Ignore } from 'ignore'
 
 const PRIVATE = /^(?:\.env(?:\..*)?|\.envrc|env\.(?:local|production|development)|\.git|\.hg|\.svn|\.ssh|\.aws|\.azure|\.gnupg|\.kube|\.docker|\.config|\.krawlup|\.krawlup-write-.*|\.codex|\.netrc|\.npmrc|\.pypirc|\.git-credentials|id_(?:rsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore|tfstate(?:\.backup)?)|(?:credentials|secrets?|service[-_]?account)(?:\..+)?|[^/]*secret[-_](?:key|token)[^/]*)$/i
@@ -28,7 +28,7 @@ function privatePath(path: string): boolean {
   return PRIVATE.test(name) || GENERATED.has(name)
 }
 
-function validatePath(path: string): string[] {
+export function validatePath(path: string): string[] {
   const parts = path.split('/')
   if (path.length > 1_024 || isAbsolute(path) || INVALID_PATH_CHAR.test(path) || parts.some((part) => !part || part === '.' || part === '..' || privatePath(part))) {
     throw new Error('Use a relative project path outside private and generated directories.')
@@ -109,7 +109,7 @@ async function readExisting(file: string): Promise<string | null> {
   })
 }
 
-class IgnorePolicy {
+export class IgnorePolicy {
   private readonly cache = new Map<string, Promise<[Ignore, Ignore]>>()
 
   constructor(private readonly root: string) {}
@@ -259,20 +259,82 @@ function runProcess(root: string, command: string, args: string[], signal?: Abor
   })
 }
 
+const BUSINESS_PATH = /(?:^|[./_-])(?:pricing|billing|checkout|terms|privacy|legal|robots)(?:[./_-]|$)/i
+const BUSINESS_COPY = /(?:<h1\b|<title\b|<meta\b[^>]*(?:description|og:title|og:description)|(?:^|[\s{"';])(?:title|headline|tagline|pricing|description|price)["']?\s*[:=])/im
+
+export function isFindingRiskEdit(path: string, oldText: string | null, newText: string): boolean {
+  return BUSINESS_PATH.test(path) || /\.(?:md|mdx)$/i.test(path) || BUSINESS_COPY.test(oldText ?? '') || BUSINESS_COPY.test(newText)
+}
+
 const EXECUTION_CONFIG = /^(?:package\.json|bunfig\.toml|\.npmrc|Makefile|Cargo\.toml|build\.rs|go\.(?:mod|work)|pyproject\.toml|setup\.py|conftest\.py|.*\.config\.[cm]?[jt]s|.*\.lock|.*lock\.json)$/i
 
 export class Workspace {
   readonly changes: FileChange[][] = []
   private turn: FileChange[] = []
+  private sourceMap?: Promise<string[]>
 
-  constructor(readonly root: string) {}
+  constructor(readonly root: string, readonly sourceRoots?: readonly string[]) {}
+
+  private inScope(path: string): boolean {
+    return !this.sourceRoots || this.sourceRoots.some((source) =>
+      source === '.' || path === source || path.startsWith(source + '/'))
+  }
+
+  private assertScope(path: string): void {
+    if (!this.inScope(path)) throw new Error('The path is outside this product’s linked source roots.')
+  }
+
+  private async* scopedFiles(directory: string): AsyncGenerator<string> {
+    if (this.inScope(directory)) {
+      yield* files(this.root, directory)
+      return
+    }
+    const directories = this.sourceRoots?.filter((path) => directory === '.' || path.startsWith(directory + '/')) ?? []
+    if (!directories.length) throw new Error('The directory is outside this product’s linked source roots.')
+    for (const path of directories) yield* files(this.root, path)
+  }
+
+  async runFindingCheck(directory: string | undefined, command: string, args: string[], signal?: AbortSignal): Promise<string> {
+    if (!directory) return this.run(command, args, signal)
+    this.assertScope(directory)
+    if (directory === '.') return this.run(command, args, signal)
+    const root = await checkedPath(this.root, directory)
+    await assertNotIgnored(this.root, directory, true)
+    return new Workspace(root).run(command, args, signal)
+  }
+
+  private async assertCleanForEdit(path: string, before: string | null): Promise<void> {
+    if (!this.sourceRoots) return
+    const output = await this.run('git', [
+      '--no-pager', '-c', 'core.fsmonitor=false', '--literal-pathspecs',
+      'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignored=matching', '--', path,
+    ])
+    const success = 'Exit 0\n'
+    if (!output.startsWith(success)) throw new Error('Finding edits require a Git working tree so existing changes can be protected.')
+    const state = output.slice(success.length)
+    if (!state) return
+    // Re-edit only the exact contents this session wrote, with no staged changes.
+    const current = [...this.changes.flat(), ...this.turn].reverse().find((change) => change.path === path)
+    if (current?.after === before && (state === ` M ${path}\0` || state === `?? ${path}\0`)) return
+    throw new Error(`Existing changes in ${path} are protected. Commit or move them before applying finding edits there.`)
+  }
+
+  async fileDigest(path: string): Promise<string> {
+    this.assertScope(path)
+    await assertNotIgnored(this.root, path)
+    const text = await readText(await checkedPath(this.root, path))
+    return createHash('sha256').update(text).digest('hex')
+  }
 
   beginTurn(): void {
     this.turn = []
   }
 
   finishTurn(): void {
-    if (this.turn.length) this.changes.push(this.turn)
+    if (this.turn.length) {
+      this.changes.push(this.turn)
+      this.sourceMap = undefined
+    }
     this.turn = []
     if (this.changes.length > 20) this.changes.shift()
   }
@@ -281,7 +343,23 @@ export class Workspace {
     return [...new Set(this.changes.flatMap((turn) => turn.map((change) => change.path)))]
   }
 
+  async findingSourceMap(): Promise<string[]> {
+    this.sourceMap ??= this.readFindingSourceMap()
+    return this.sourceMap
+  }
+
+  private async readFindingSourceMap(): Promise<string[]> {
+    const candidates: string[] = []
+    const relevant = /(?:^|\/)(?:app|root|page|head|layout|index|template|routes?|robots|sitemap|manifest|package|vitest|playwright|.*\.(?:test|spec))\.[a-z0-9]+$/i
+    for await (const path of this.scopedFiles('.')) {
+      if (relevant.test(path)) candidates.push(path)
+      if (candidates.length >= 40) break
+    }
+    return candidates.sort()
+  }
+
   async read(path: string, start = 1, count = 100): Promise<string> {
+    this.assertScope(path)
     if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(count) || count < 1 || count > 240) {
       throw new Error('Choose a positive start line and a line count from 1 to 240.')
     }
@@ -294,8 +372,8 @@ export class Workspace {
 
   async list(directory = '.', contains = ''): Promise<string> {
     const results: string[] = []
-    for await (const path of files(this.root, directory)) {
-      if (path.toLowerCase().includes(contains.toLowerCase())) results.push(path)
+    for await (const path of this.scopedFiles(directory)) {
+      if (this.inScope(path) && path.toLowerCase().includes(contains.toLowerCase())) results.push(path)
       if (results.length === 150) break
     }
     return bounded(results.sort().join('\n') || '[No matches]')
@@ -306,8 +384,8 @@ export class Workspace {
     const results: string[] = []
     let inspectedBytes = 0
     const term = query.toLowerCase()
-    for await (const path of files(this.root, directory)) {
-      if (!path.toLowerCase().includes(contains.toLowerCase())) continue
+    for await (const path of this.scopedFiles(directory)) {
+      if (!this.inScope(path) || !path.toLowerCase().includes(contains.toLowerCase())) continue
       const content = await checkedPath(this.root, path).then(readText).catch(() => null)
       if (content === null) continue
       inspectedBytes += Buffer.byteLength(content)
@@ -321,6 +399,7 @@ export class Workspace {
   }
 
   async edit(path: string, oldText: string | null, newText: string, authorize: Approval): Promise<string> {
+    this.assertScope(path)
     if (Buffer.byteLength(newText) > MAX_WRITE || (oldText !== null && Buffer.byteLength(oldText) > MAX_WRITE)) {
       throw new Error('The proposed edit exceeds the write limit.')
     }
@@ -341,11 +420,14 @@ export class Workspace {
     }
     if (before === after) return `No changes to ${path}.`
     if (Buffer.byteLength(after) > MAX_FILE) throw new Error('The resulting file exceeds the size limit.')
+    await this.assertCleanForEdit(path, before)
     if (!await authorize(`${before === null ? 'Create' : 'Edit'} ${path}`)) return 'Permission declined.'
     if (await checkedPath(this.root, path, oldText === null) !== file || await readExisting(file) !== before) {
       throw new Error('The file changed since review. Read it again before editing.')
     }
     await assertNotIgnored(this.root, path)
+    await this.assertCleanForEdit(path, before)
+    if (await readExisting(file) !== before) throw new Error('The file changed before writing.')
     await atomicWrite(file, after, before !== null)
     this.turn.push({ path, before, after })
     return `Updated ${path}`
@@ -361,6 +443,7 @@ export class Workspace {
     }
     if (!await authorize(`Undo the last agent edits in ${[...filesToUndo.keys()].join(', ')}`)) return 'Undo cancelled.'
     for (const change of filesToUndo.values()) {
+      await this.assertCleanForEdit(change.path, change.after)
       if (await readExisting(await checkedPath(this.root, change.path)) !== change.after) {
         throw new Error(`${change.path} has changed since the agent edit. Undo cancelled to preserve those changes.`)
       }
@@ -382,6 +465,7 @@ export class Workspace {
       throw error
     }
     this.changes.pop()
+    this.sourceMap = undefined
     return `Undid the last agent edits in ${[...filesToUndo.keys()].join(', ')}.`
   }
 
@@ -419,7 +503,7 @@ export class Workspace {
       // before Git reads content from either the current tree or HEAD.
       if (!/^:(?:000000|100644|100755) (?:000000|100644|100755) /.test(metadata)) continue
       try {
-        if (await policy.isIgnored(name)) continue
+        if (!this.inScope(name) || await policy.isIgnored(name)) continue
         const info = await checkedPath(this.root, name).then(lstat).catch((error) => {
           if (isMissing(error)) return null
           throw error

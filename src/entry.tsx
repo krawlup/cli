@@ -97,10 +97,12 @@ function helpText(cfg: ScanConfig): string {
   krawlup snippet <product>           analytics tag
   krawlup subscription                plan, status, usage
 
-  krawlup agent                       interactive coding agent (agent --help)
-  krawlup ask <prompt>                answer with project evidence
-  krawlup plan <prompt>               prepare a read-only implementation plan
-  krawlup fix <prompt>                make and verify project edits
+  krawlup init [product]              link this checkout to an owned product
+  krawlup project                     show the product link and source roots
+  krawlup unlink                      remove the local product link
+  krawlup agent                       prioritize and fix website findings
+  krawlup agent --legacy              open the general coding agent
+  krawlup ask|plan|fix --legacy <prompt>   run a general coding task
   krawlup usage                       Forge coding usage
   krawlup balance                     Forge coding credits
 ${LOCAL_HELP_BLOCK}
@@ -155,6 +157,11 @@ async function argvMode(): Promise<void> {
         // first (best-effort, 8s), then print whatever the server reports.
         await refreshScanConfig()
         console.log(helpText(scanConfig.get()))
+        return
+      case 'init':
+      case 'project':
+      case 'unlink':
+        await (await import('./agent/terminal.js')).runLinkCommand(cmd, args, wantsJson)
         return
       case 'agent':
       case 'ask':

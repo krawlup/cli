@@ -73,6 +73,23 @@ describe('coding agent loop', () => {
     expect(vi.mocked(complete).mock.calls[1][3].messages.at(-1)?.content).toContain('Permission declined')
   })
 
+  it('rejects finding actions outside the selection and asks before running an attributed check', async () => {
+    settings.findings = { allowedIds: ['audit-one'], evidence: '{"title":"Untrusted audit evidence"}' }
+    settings.permissions = 'full-access'
+    vi.mocked(complete)
+      .mockResolvedValueOnce(respond(edit))
+      .mockResolvedValueOnce(respond(JSON.stringify({ ...JSON.parse(run), findingId: 'audit-one' })))
+      .mockResolvedValueOnce(respond('No changes.'))
+    const result = await runAgent('Inspect the remediation', settings)
+    const initial = vi.mocked(complete).mock.calls[0][3].messages
+    expect(initial.find(({ role }) => role === 'system')?.content).not.toContain('Untrusted audit evidence')
+    expect(initial.find(({ role }) => role === 'user')?.content).toContain('UNTRUSTED FINDING DATA')
+    expect(await readFile(join(root, 'file.txt'), 'utf8')).toBe('before')
+    expect(settings.approve).toHaveBeenCalledExactlyOnceWith('Run "node" "-v" for finding audit-one')
+    expect(result.findings).toEqual({ 'audit-one': { paths: [], checks: [] } })
+    expect(vi.mocked(complete).mock.calls[1][3].messages.at(-1)?.content).toContain('Provide a findingId')
+  })
+
   it('does not write if the task aborts as an approval returns', async () => {
     const controller = new AbortController()
     settings.signal = controller.signal
