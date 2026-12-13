@@ -4,6 +4,17 @@ All notable changes to `@krawlup/cli` are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/) and the package
 uses [semantic versioning](https://semver.org/).
 
+## 1.5.0
+
+- Link an owned Krawlup product and one or more source roots with
+  `krawlup init`. Use `krawlup project` to view the link and `krawlup unlink`
+  to remove it.
+- `krawlup agent` opens a prioritized website findings dashboard. Select a
+  batch, generate missing cards after quota confirmation, apply scoped edits,
+  and track local verification separately from newer live scan outcomes.
+- General coding remains available with `krawlup agent --legacy`. Add
+  `--legacy` to one-shot `ask`, `plan`, and `fix` commands.
+
 ## 1.4.0
 
 ### Added

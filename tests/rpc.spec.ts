@@ -147,5 +147,6 @@ describe('createRpc over a scripted server', () => {
   it('builds the MCP url from the api base', () => {
     expect(mcpUrl('https://krawlup.com')).toBe('https://krawlup.com/api/mcp')
     expect(mcpUrl('https://krawlup.com/')).toBe('https://krawlup.com/api/mcp')
+    expect(mcpUrl('https://api.krawlup.com')).toBe('https://api.krawlup.com/mcp')
   })
 })

@@ -39,7 +39,8 @@ export interface Rpc {
 }
 
 export function mcpUrl(apiBase: string): string {
-  return `${apiBase.replace(/\/+$/, '')}/api/mcp`
+  const prefix = new URL(apiBase).hostname === 'api.krawlup.com' ? '' : '/api'
+  return `${apiBase.replace(/\/+$/, '')}${prefix}/mcp`
 }
 
 function isUnauthorized(e: unknown): boolean {

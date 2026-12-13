@@ -10,7 +10,7 @@
 
 Check a website, manage your listings and read reports in your terminal.
 To work on the code, see the [coding agent setup](#coding-agent) for
-Krawlup Forge and OpenCode Go. You can use it in any project folder.
+Krawlup Forge and OpenCode Go. Link a project to work through its measured website findings.
 
 Runs on **Node.js** (≥ 18) or **Bun** (≥ 1.2).
 
@@ -220,10 +220,47 @@ logged in, 1 = the server refused — its sentence is printed verbatim).
 
 ## Coding agent
 
-Open a terminal in your project folder. The coding agent requires version
-1.4.0 or later. Check with `krawlup --version`, then choose **one** provider
-below. `krawlup` alone opens your Krawlup account tools.
-`krawlup agent` opens the coding prompt in Fix mode.
+Use version 1.5.0 or later to turn a Krawlup website scan into a batch of
+repository edits. Open a terminal in your checkout and sign in to the
+Krawlup account that owns the website. Choose a coding provider below.
+
+```bash
+krawlup init example.com
+krawlup agent
+```
+
+On first launch, `krawlup agent` offers to link an owned product. It suggests
+products based on the folder and detected framework, and waits for you to
+choose. `krawlup init` accepts an exact product key, website domain, or unique
+title. Run it from a subdirectory or pass `--project` to place the link there. Confirm link changes interactively or pass `--replace` explicitly. In a monorepo, repeat `--root` to select the source directories.
+
+```bash
+krawlup init example.com --root apps/web --root packages/marketing
+krawlup project
+krawlup unlink
+```
+
+The CLI stores the product key and relative source roots in
+`.krawlup/project.json`. You can share that file with teammates. Their own
+Krawlup credentials determine whether they can access the linked product.
+The built-in file tools stay within the configured roots, and finding edits
+protect any target file with existing Git changes. Keep a Git working tree
+for those checks.
+
+| Command | What it does |
+|---|---|
+| `/issues`, `/refresh` | Show prioritized findings and fetch a fresh report. |
+| `/select 1,3` | Choose findings by their displayed numbers. You can also use `recommended` or `all`, up to five per batch. |
+| `/generate 2` | Request a missing fix card after seeing the maximum allowance it can use. |
+| `/plan`, `/ask <question>` | Inspect the selection without changing files. |
+| `/fix` | Review and confirm the selected batch. Pressing Enter at the main prompt previews the recommended batch. |
+| `/verify` | Run explicitly approved checks against matching local edits and record successful results per finding. |
+| `/rescan` | Request a live scan after deployment and see what resolved, persisted, or returned when Krawlup has a newer measurement. |
+
+Each missing card can use one AI fix-card allowance, separate from provider
+billing. Local progress distinguishes **Applied locally** and **Verified
+locally**. Live outcomes require newer scan evidence. Deploy through your
+normal release process before using `/rescan` to check a change.
 
 ### Choose a provider
 
@@ -253,7 +290,7 @@ in your wallet for when you have an eligible subscription again.
 
 ### OpenCode Go
 
-You can stay signed out of Krawlup. Run this in your project folder.
+Sign in to Krawlup to open product findings. Supply your own OpenCode Go API key for coding requests.
 
 ```bash
 krawlup agent --provider opencode-go --permissions ask-always
@@ -270,9 +307,11 @@ Type `/model` to list choices and `/model` followed by the ID to pick one.
 Use `/reasoning` to see supported levels for that model. Choose a listed
 level or restore the default with `/reasoning default`.
 
-### Your first task
+### General coding with `--legacy`
 
-Inside the agent, start with a read-only plan.
+Use `krawlup agent --legacy` for a general coding prompt. OpenCode Go supports
+legacy mode without a Krawlup sign-in. In legacy mode you can start with a
+read-only plan.
 
 ```text
 /plan Find where the homepage title is set and suggest a clearer title.
@@ -288,9 +327,9 @@ Use `/sessions` and `/resume <id>` to continue a saved conversation,
 For a single task, run one of these commands from the shell after setup.
 
 ```bash
-krawlup ask "Where is authentication handled?" --provider opencode-go
-krawlup plan "Add CSV export to the reports page" --provider forge
-krawlup fix "Fix the failing parser" --provider forge --budget 10 --agents 1
+krawlup ask --legacy "Where is authentication handled?" --provider opencode-go
+krawlup plan --legacy "Add CSV export to the reports page" --provider forge
+krawlup fix --legacy "Fix the failing parser" --provider forge --budget 10 --agents 1
 ```
 
 In interactive sessions, use `/plan` or `/fix` with or without a prompt.
@@ -299,8 +338,10 @@ The selected mode applies to follow-up messages until you switch modes.
 Inside an interactive session, `/permissions ask-always` asks before each
 operation; `autonomous` (the default) permits scoped reads and edits and asks
 before commands or sensitive edits; `full-access` allows edits and commands
-without per-action approval for that terminal session. `ask-always` requires
-an interactive terminal. `ask` and `plan` cannot edit or run commands. `fix`
+without per-action approval in legacy mode. In findings mode, verification commands always ask for approval. `ask-always` requires
+an interactive terminal. In findings mode, Ask Always skips automatic
+framework and source-file discovery. It asks before rereading applied
+files for local verification or a pending progress sync. `ask` and `plan` cannot edit or run commands. `fix`
 can edit and run commands. `/review` is read-only. `/verify` can run scripts in Fix mode. Tool calls are limited to 18 steps per task and 6 per helper;
 optional helpers are read-only and limited to two.
 

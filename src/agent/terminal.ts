@@ -7,7 +7,11 @@ import type { CompleterResult } from 'node:readline'
 import { Writable } from 'node:stream'
 import type { Model, ProviderId } from './contracts.js'
 import { balance, connectGo, models, usage } from './providers.js'
-import { runAgent } from './engine.js'
+import { runAgent, type RunSettings } from './engine.js'
+import { FindingTerminal, findingsHelp } from './finding-terminal.js'
+import { listOwnedProducts } from './findings.js'
+import { linkedRoot, readProject } from './project.js'
+import { chooseProject, projectSession, runProjectCommand } from './project-command.js'
 import {
   DEFAULT_COMPACT,
   compactConversation,
@@ -22,10 +26,11 @@ import { discoverProject, projectLabel, Workspace, type PermissionMode, type Tur
 
 const HELP = `Krawlup coding agent
 
-  krawlup agent [prompt]   open the terminal agent or run a fix
-  krawlup ask <prompt>    inspect a project and answer
-  krawlup plan <prompt>   prepare a read-only implementation plan
-  krawlup fix <prompt>    edit and verify a fix
+  krawlup agent                    prioritize and fix findings for a linked product
+  krawlup agent --legacy [prompt]  open the general coding prompt or run a fix
+  krawlup ask --legacy <prompt>     inspect a project and answer
+  krawlup plan --legacy <prompt>    prepare a read-only coding plan
+  krawlup fix --legacy <prompt>     edit and verify a general coding task
   krawlup usage           show Forge coding usage
   krawlup balance         show Forge coding credits
 
@@ -38,7 +43,7 @@ const HELP = `Krawlup coding agent
   --agents <0-2>          allow read-only subagents
   --json                 output a structured result
 
-Inside the agent
+Inside the legacy agent
   /ask <prompt>   answer using project evidence
   /plan [prompt]  plan in read-only mode
   /fix [prompt]   apply and verify changes
@@ -65,10 +70,10 @@ Inside the agent
   /help                        show commands
   /exit                        exit the agent`
 
-const SLASH = HELP.split('\n').flatMap((line) => {
+const SLASH = [...new Set([HELP, findingsHelp].join('\n').split('\n').flatMap((line) => {
   const match = /^  (\/\S+)/.exec(line)
   return match ? [match[1]] : []
-})
+}))]
 const BILLING_URL = 'https://dash.krawlup.com/agent'
 
 function safeOutput(text: string): string {
@@ -77,7 +82,7 @@ function safeOutput(text: string): string {
   return text
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, '')
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '')
 }
 
 function print(text: string): void {
@@ -236,6 +241,7 @@ interface Options {
   permissions?: PermissionMode
   budget?: number
   helpers?: number
+  legacy?: boolean
   prompt: string
 }
 
@@ -251,6 +257,10 @@ function options(args: string[]): Options {
     }
     if (!flags || !arg.startsWith('--')) {
       prompt.push(arg)
+      continue
+    }
+    if (arg === '--legacy') {
+      settings.legacy = true
       continue
     }
     const value = args[++index]
@@ -330,8 +340,9 @@ class AgentTerminal {
     root: string,
     settings: Options,
     readonly terminal?: Terminal,
+    workspace?: Workspace,
   ) {
-    this.workspace = new Workspace(root)
+    this.workspace = workspace ?? new Workspace(root)
     this.projectChanges.set(root, this.workspace)
     this.store = new SessionStore(projectId(root))
     this.conversation = newConversation(
@@ -346,6 +357,14 @@ class AgentTerminal {
     this.permissions = settings.permissions ?? 'autonomous'
     this.budget = settings.budget
     this.helpers = settings.helpers ?? 0
+  }
+
+  provider(): ProviderId {
+    return this.conversation.provider
+  }
+
+  permissionMode(): PermissionMode {
+    return this.permissions
   }
 
   heading(): string {
@@ -382,6 +401,7 @@ class AgentTerminal {
     mode: TurnMode,
     quiet = false,
     onText?: (chunk: string) => void,
+    findings?: RunSettings['findings'],
   ): Promise<Awaited<ReturnType<typeof runAgent>>> {
     if (!prompt.trim()) throw new Error(`Enter a prompt for ${mode}.`)
     if (prompt.length > 60_000) throw new Error('The prompt exceeds 60,000 characters.')
@@ -396,10 +416,13 @@ class AgentTerminal {
       if (this.conversation.effort && !model.efforts.includes(this.conversation.effort)) {
         throw new Error(`Reasoning level ${this.conversation.effort} is unavailable for ${model.id}.`)
       }
+      const conversation = findings
+        ? { ...newConversation(this.conversation.provider), model: this.conversation.model, effort: this.conversation.effort }
+        : this.conversation
       const result = await runAgent(prompt, {
         workspace: this.workspace,
         project: this.store.project,
-        conversation: this.conversation,
+        conversation,
         model,
         mode,
         permissions: this.permissions,
@@ -412,9 +435,10 @@ class AgentTerminal {
         },
         onText,
         signal,
+        findings,
       })
       try {
-        await this.store.save(this.conversation)
+        if (!findings) await this.store.save(this.conversation)
       } catch (error) {
         process.stderr.write(`Could not save conversation: ${safeOutput((error as Error).message)}\n`)
       }
@@ -434,6 +458,12 @@ class AgentTerminal {
     })
     if (streamed) process.stdout.write('\n')
     else print(result.text)
+  }
+
+  async undoFinding(): Promise<boolean> {
+    const last = this.workspace.changes.at(-1)
+    print(await this.workspace.undo((message) => this.terminal!.approve(message)))
+    return !!last && this.workspace.changes.at(-1) !== last
   }
 
   async command(line: string): Promise<boolean> {
@@ -596,7 +626,9 @@ class AgentTerminal {
             mode === 'full-access' &&
             this.permissions !== mode &&
             !(await this.terminal!.approve(
-              'Allow commands and edits without prompts for this session, including commands that access files outside the project',
+              this.workspace.sourceRoots
+                ? 'Allow routine scoped finding edits and reads without per-action prompts for this session'
+                : 'Allow commands and edits without prompts for this session, including commands that access files outside the project',
             ))
           )
             break
@@ -680,7 +712,11 @@ class AgentTerminal {
         break
       case '/help':
         print(
-          this.conversation.provider === 'hosted'
+          this.workspace.sourceRoots
+            ? HELP.split('Inside the legacy agent')[1].split('\n').filter((line) =>
+              /^  \/(?:usage|balance|topup|budget|provider|model|reasoning|permissions|agents|diff|changes|undo|exit)\b/.test(line),
+            ).join('\n')
+            : this.conversation.provider === 'hosted'
             ? HELP.split('\n')
                 .filter((line) => !line.includes('reasoning'))
                 .join('\n')
@@ -698,7 +734,7 @@ class AgentTerminal {
 
 export async function runAgentCommand(command: string, args: string[], wantsJson: boolean): Promise<void> {
   if (args.includes('--help') || args.includes('-h')) {
-    print(HELP)
+    print(HELP + '\n\n' + findingsHelp)
     return
   }
   if (command === 'usage' || command === 'balance') {
@@ -714,6 +750,17 @@ export async function runAgentCommand(command: string, args: string[], wantsJson
   }
 
   const settings = options(args)
+  if (!settings.legacy && (command !== 'agent' || settings.prompt)) {
+    throw new Error('General coding prompts now require --legacy. Run krawlup agent for website findings.')
+  }
+  if (!settings.legacy && wantsJson) {
+    const directory = await linkedRoot(settings.project)
+    const config = await readProject(directory)
+    if (!config) throw new Error('Link an owned product with krawlup init first.')
+    const { fetchFindings } = await import('./findings.js')
+    print(JSON.stringify(await fetchFindings(config.productKey)))
+    return
+  }
   const isInteractive = command === 'agent' && !settings.prompt && !wantsJson
   const hasTerminal = !!process.stdin.isTTY && !!process.stdout.isTTY && !wantsJson
   if (isInteractive && !hasTerminal)
@@ -721,9 +768,52 @@ export async function runAgentCommand(command: string, args: string[], wantsJson
   if (!isInteractive && !settings.prompt) throw new Error(`Usage: krawlup ${command} <prompt>`)
   if (settings.permissions === 'full-access')
     throw new Error('Enable Full Access inside the agent with /permissions full-access.')
-  const root = await discoverProject(settings.project, !!settings.project)
+  const root = settings.legacy ? await discoverProject(settings.project, !!settings.project) : await linkedRoot(settings.project)
   const terminal = hasTerminal ? new Terminal() : undefined
   try {
+    if (!settings.legacy && terminal) {
+      const io = {
+        print,
+        approve: terminal.approve.bind(terminal),
+        question: terminal.question.bind(terminal),
+        withTask: terminal.withTask.bind(terminal),
+      }
+      const provider = settings.provider ?? (preferences().provider === 'opencode-go' ? 'opencode-go' : 'hosted')
+      await projectSession(io, provider === 'hosted')
+      let config = await readProject(root)
+      let product
+      if (!config) {
+        const match = await chooseProject(root, { discover: settings.permissions !== 'ask-always' }, io)
+        if (!match) return
+        config = match.config
+        product = match.product
+      } else {
+        product = (await listOwnedProducts()).find(({ key }) => key === config?.productKey)
+        if (!product) throw new Error('This session cannot access the linked product. Sign in to the owning account or run krawlup init to relink.')
+      }
+      const workspace = new Workspace(root, config.roots)
+      const app = new AgentTerminal(root, settings, terminal, workspace)
+      const dashboard = new FindingTerminal(config, product, workspace, {
+        heading: () => app.heading(),
+        provider: () => app.provider(),
+        permissionMode: () => app.permissionMode(),
+        answer: (prompt, mode, scope) => app.answer(prompt, mode, false, undefined, scope),
+        undo: () => app.undoFinding(),
+        command: (line) => app.command(line),
+      }, io)
+      await dashboard.refresh()
+      await dashboard.show()
+      while (!terminal.closed) {
+        const line = (await terminal.question('krawlup findings> ')).trim()
+        if (terminal.closed) break
+        try {
+          if (!await dashboard.command(line)) break
+        } catch (error) {
+          if ((error as Error).name !== 'AbortError') print((error as Error).message)
+        }
+      }
+      return
+    }
     const app = new AgentTerminal(root, settings, terminal)
     if (isInteractive && terminal) {
       print(`Krawlup agent · ${app.heading()}\nEnter a task or use /help.`)
@@ -741,6 +831,20 @@ export async function runAgentCommand(command: string, args: string[], wantsJson
     const mode = command === 'ask' || command === 'plan' ? command : 'fix'
     const result = await app.answer(settings.prompt, mode, wantsJson)
     print(wantsJson ? JSON.stringify(result) : result.text)
+  } finally {
+    terminal?.close()
+  }
+}
+
+export async function runLinkCommand(command: string, args: string[], wantsJson: boolean): Promise<void> {
+  const terminal = command === 'init' && !!process.stdin.isTTY && !!process.stdout.isTTY && !wantsJson
+    ? new Terminal() : undefined
+  try {
+    await runProjectCommand(command, args, wantsJson, terminal && {
+      print,
+      approve: terminal.approve.bind(terminal),
+      question: terminal.question.bind(terminal),
+    }, print)
   } finally {
     terminal?.close()
   }
