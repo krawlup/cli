@@ -8,7 +8,7 @@
  * knows falls back to one fresh registration.
  */
 import { clearCache } from '../state/store.js'
-import { setSession, getSession, normalizedApiBase } from './session.js'
+import { setSession, getSession, normalizedApiBase, takeSessionForLogout } from './session.js'
 import { browserLogin, discoverMetadata, openBrowser, revokeSession } from './oauth.js'
 import type { OAuthSession } from '../connect/credentials.js'
 import { forgetDeviceId } from '../connect/identity.js'
@@ -20,6 +20,7 @@ export interface LoginOutcome {
 
 export async function runLogin(opts: {
   apiBase?: string
+  agent?: boolean
   /** Called once the authorize URL is ready; `opened` says the browser launch succeeded. */
   onUrl: (url: string, opened: boolean) => void
 }): Promise<LoginOutcome> {
@@ -30,6 +31,7 @@ export async function runLogin(opts: {
   const attempt = async (priorClientId?: string) =>
     browserLogin({
       metadata,
+      agent: opts.agent,
       priorClientId: priorClientId || undefined,
       onAuthorizeUrl: (url) => {
         void openBrowser(url).then((opened) => opts.onUrl(url, opened))
@@ -65,8 +67,8 @@ export async function runLogin(opts: {
 }
 
 export async function runLogout(): Promise<void> {
-  const s = getSession()
-  if (s?.kind === 'oauth') {
+  const s = await takeSessionForLogout()
+  if (s) {
     try {
       const m = await discoverMetadata(s.api)
       // RFC 7009: revoking the refresh token kills the whole token family
@@ -78,7 +80,6 @@ export async function runLogout(): Promise<void> {
       /* best effort — the local session is deleted regardless */
     }
   }
-  await setSession(null)
   // The device id is a per-install correlation handle — logout deletes it
   // so the next login starts as a fresh device.
   await forgetDeviceId().catch(() => {})

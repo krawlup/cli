@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { link, mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { discoverProject, projectLabel, Workspace } from '../src/agent/workspace.js'
@@ -28,6 +29,8 @@ describe('coding workspace', () => {
   it('excludes private files, symlinks, generated files and outside paths', async () => {
     await writeFile(join(root, 'src', 'entry.ts'), 'let feature = "krawlup"\n')
     await writeFile(join(root, '.env.test'), 'krawlup secret')
+    await writeFile(join(root, '.envrc'), 'krawlup environment')
+    await writeFile(join(root, 'terraform.tfstate'), 'krawlup infrastructure')
     await writeFile(join(folder, 'outside.txt'), 'krawlup outside')
     await symlink(join(folder, 'outside.txt'), join(root, 'link.txt'))
     await mkdir(join(root, 'node_modules'))
@@ -37,6 +40,30 @@ describe('coding workspace', () => {
     await expect(workspace.read('.env.test')).rejects.toThrow('relative project path')
     await expect(workspace.read('../outside.txt')).rejects.toThrow('relative project path')
     await expect(workspace.read('link.txt')).rejects.toThrow('symbolic links')
+  })
+
+  it('reports regular updates and deletions while excluding private paths and links from Git diff', async () => {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'pipe' })
+    git('init', '-q')
+    await writeFile(join(root, 'public.txt'), 'before')
+    await writeFile(join(root, 'src', 'remove.txt'), 'former text')
+    await writeFile(join(root, 'hardlink.txt'), 'before')
+    await writeFile(join(root, '.envrc'), 'initial secret')
+    await symlink('/private/before', join(root, 'link.txt'))
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--no-gpg-sign', '-qm', 'fixture')
+    await writeFile(join(root, '.envrc'), 'updated secret')
+    await writeFile(join(root, 'public.txt'), 'public change')
+    await rm(join(root, 'src'), { recursive: true })
+    await unlink(join(root, 'link.txt'))
+    await symlink('/private/after', join(root, 'link.txt'))
+    await unlink(join(root, 'hardlink.txt'))
+    await writeFile(join(folder, 'outside.txt'), 'outside secret')
+    await link(join(folder, 'outside.txt'), join(root, 'hardlink.txt'))
+    const diff = await workspace.diff()
+    expect(diff).toContain('+public change')
+    expect(diff).toContain('-former text')
+    expect(diff).not.toMatch(/secret|\/private\/|hardlink\.txt/)
   })
 
   it('respects Git and Krawlup exclude patterns on direct paths and searches', async () => {

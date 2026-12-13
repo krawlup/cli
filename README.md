@@ -6,12 +6,11 @@
 
 </div>
 
-# Official CLI for krawlup — manage products, insights and analytics from the terminal, with a free no-account site battery.
+# Krawlup CLI
 
-An interactive, streaming CLI for [krawlup.com](https://krawlup.com):
-your products, scan scores, website analytics, keyword boards and
-rescans — without leaving the terminal. Sign in once with your browser
-(OAuth); everything after that is plain text at typing speed.
+Check a website, manage your listings and read reports in your terminal.
+To work on the code, see the [coding agent setup](#coding-agent) for
+Krawlup Forge and OpenCode Go. You can use it in any project folder.
 
 Runs on **Node.js** (≥ 18) or **Bun** (≥ 1.2).
 
@@ -118,7 +117,7 @@ instead of a browser cookie:
 - A **live scan screen** walks the real stages — queue wait → page
   capture → real-user field data → Lighthouse → scoring → saving — with
   a pacing bar that never claims 100% before the report exists, and
-  tesc to stop waiting while the scan itself keeps running server-side.
+  `Esc` to stop waiting while the scan itself keeps running server-side.
 - The report block is the site's own numbers: overall score, band,
   verdict, scorecards, issues with severities, broken links, Lighthouse
   and Crux context. Every server refusal (quota, listed domain, rate
@@ -185,7 +184,7 @@ krawlup utm --help
 
 ## Login
 
-`krawlup login` (or `npx @krawlup/cli login`) opens your browser: you approve the **Krawlup TUI**
+`krawlup login` (or `npx @krawlup/cli login`) opens your browser: you approve the **Krawlup CLI**
 connection once (read your data, start scans, manage listings — the
 consent screen lists exactly that), and the terminal picks the tokens
 up on a localhost callback. Tokens rotate automatically and sit at
@@ -195,11 +194,11 @@ dashboard's **Agent access** page, or `krawlup logout`.
 In CI (or anywhere a browser is awkward), `KRAWLUP_KEY` with an agent
 key from the same page works as a static escape hatch, and
 `KRAWLUP_API` moves the API base (a local dev API is exempt from the
-https-only rule).
+https-only rule). Unset `KRAWLUP_KEY` before using Forge. It overrides browser sign-in and cannot authorize credit spending.
 
 ## Scriptable too
 
-Every command runs one-shot outside interactive mode. Perfect for scripts, CI pipelines, or AI agents:
+Use one-shot commands for scripts and CI runs.
 
 ```bash
 # With global install:
@@ -221,67 +220,104 @@ logged in, 1 = the server refused — its sentence is printed verbatim).
 
 ## Coding agent
 
-Krawlup CLI includes a terminal coding agent with five task modes: `ask` and
-`plan` are read-only, `fix` can edit files and run commands, `review` inspects
-the working-tree diff, and `verify` runs checks. It works in the selected
-project directory and saves sessions locally so you can resume them.
+Open a terminal in your project folder. The coding agent requires version
+1.4.0 or later. Check with `krawlup --version`, then choose **one** provider
+below. `krawlup` alone opens your Krawlup account tools.
+`krawlup agent` opens the coding prompt in Fix mode.
 
-Forge is Krawlup's hosted coding provider. Access requires an active paid
-monthly or yearly subscription; trials, introductory offers, and subscription
-grace periods do not qualify. Existing wallet credits do not expire, but Forge
-still requires an eligible subscription. Check `krawlup balance` and
-`krawlup usage` to see eligibility, available and reserved credits, and usage.
-Use `--budget <credits>` or `/budget` to cap Forge spend for a task.
+### Choose a provider
 
-To connect Forge, sign in with its additional agent permission:
+| Provider | How it works | Cost and access |
+|---|---|---|
+| **Forge** | Sends task context to Krawlup's hosted coding service. | Requires an active paid monthly or yearly subscription; trials, introductory offers, and grace periods are not eligible. Forge credits are separate, do not expire, and are shown by `krawlup balance` and `krawlup usage`. |
+| **OpenCode Go** | Sends model requests from your computer directly to OpenCode using your OpenCode Go API key. | Uses your OpenCode account and key; it does not spend Forge credits or require Forge eligibility. OpenCode sets its own model availability and billing. |
+
+### Krawlup Forge
+
+[Top up credits](https://dash.krawlup.com/agent?tab=top-up), then run
+each line separately. Approve credit spending in your browser, even if
+you previously signed in without `--agent`.
 
 ```bash
 krawlup login --agent
-krawlup agent
+krawlup balance
+krawlup agent --provider forge --permissions ask-always
 ```
 
-OpenCode Go is an alternative provider. Its model requests go directly from
-your machine to OpenCode using your Go API key; it does not use Forge credits.
-Connect in the interactive agent with `/provider opencode-go connect`, then
-paste your key, or set `OPENCODE_GO_API_KEY`. The key is stored locally in
-`~/.krawlup/opencode-go.key` with owner-only permissions when entered in the
-agent. Choose a model with `/model`.
+Use `/usage` inside the agent or `krawlup usage` in your terminal. Open
+[Usage](https://dash.krawlup.com/agent?tab=usage) to see costs by project
+and task. Use `/budget 10` for an example cap of 10 credits per task.
+Remove that cap with `/budget off`. Account limits still apply.
+If you cancel, access lasts through the paid end date. Credits remain
+in your wallet for when you have an eligible subscription again.
+
+### OpenCode Go
+
+You can stay signed out of Krawlup. Run this in your project folder.
 
 ```bash
-# One-shot, read-only question or plan
-krawlup ask "Where is authentication handled?" --project ./my-app
-krawlup plan "Add CSV export to the reports page" --project ./my-app
+krawlup agent --provider opencode-go --permissions ask-always
+```
 
-# Interactive session, then use /fix, /review, or /verify
-krawlup agent --project ./my-app
+Inside the agent, type `/provider opencode-go connect`. Paste the API key
+from your Go workspace at the hidden prompt. The CLI saves it in
+`~/.krawlup/opencode-go.key` with owner-only permissions. To remove it,
+use `/provider opencode-go disconnect`. You can skip saving a key by setting
+`OPENCODE_GO_API_KEY` in your environment. That variable takes priority.
+Unset it separately when disconnecting.
 
-# One-shot fix; command execution in fix mode may ask for approval
-krawlup fix "Handle an empty response from the API" --project ./my-app
+Type `/model` to list choices and `/model` followed by the ID to pick one.
+Use `/reasoning` to see supported levels for that model. Choose a listed
+level or restore the default with `/reasoning default`.
 
-# Optional Forge budget and read-only helper agents (up to two)
-krawlup fix "Find and fix the failing parser" --budget 2 --agents 1
+### Your first task
+
+Inside the agent, start with a read-only plan.
+
+```text
+/plan Find where the homepage title is set and suggest a clearer title.
+```
+
+Approve the file reads you expect. If you agree with the plan, save your
+existing work and try `/fix Apply only the title change`. Review with
+`/changes` and `/diff`, then run `/verify`. Commands can modify files.
+Use `/undo` for the last recorded agent edit. It cannot undo a command.
+Use `/sessions` and `/resume <id>` to continue a saved conversation,
+`/help` for all commands and `/exit` to return to your shell.
+
+For a single task, run one of these commands from the shell after setup.
+
+```bash
+krawlup ask "Where is authentication handled?" --provider opencode-go
+krawlup plan "Add CSV export to the reports page" --provider forge
+krawlup fix "Fix the failing parser" --provider forge --budget 10 --agents 1
 ```
 
 In interactive sessions, use `/plan` or `/fix` with or without a prompt.
 The selected mode applies to follow-up messages until you switch modes.
 
 Inside an interactive session, `/permissions ask-always` asks before each
-operation; `autonomous` (the default) permits scoped reads and edits and asks before
-commands or sensitive edits; `full-access` allows edits and commands
+operation; `autonomous` (the default) permits scoped reads and edits and asks
+before commands or sensitive edits; `full-access` allows edits and commands
 without per-action approval for that terminal session. `ask-always` requires
 an interactive terminal. `ask` and `plan` cannot edit or run commands. `fix`
-can edit and run commands; `verify` can run commands but not edit. Other modes
-are read-only. Tool calls are limited to 18 steps per task and 6 per helper.
-Optional helpers are read-only and limited to two.
+can edit and run commands. `/review` is read-only. `/verify` can run scripts in Fix mode. Tool calls are limited to 18 steps per task and 6 per helper;
+optional helpers are read-only and limited to two.
 
-Approved subprocesses and Full Access commands can act outside the project.
-The built-in file tools read and write within the selected project. It skips common
-private and generated paths, including `.env` files, `.git`, credential files,
-`node_modules`, and build outputs; it also rejects symlink traversal. Saved
-conversation sessions and OpenCode Go credentials stay under `~/.krawlup`.
-Forge sends task context to Krawlup's hosted service; OpenCode Go sends it to
-OpenCode. Switching providers with an existing conversation asks before
-sharing that conversation's context with the new provider.
+**Before you run it:** the model receives the conversation and project context
+needed for your task. Forge sends that context to Krawlup's hosted service;
+OpenCode Go sends it to OpenCode. The built-in file tools stay within the
+selected project, skip common private and generated paths (including `.env`,
+`.git`, credential files, `node_modules`, and build outputs), and reject
+symlink traversal. Approved subprocesses and `full-access` commands can act
+outside the project, so review command approvals and file changes. Sessions
+and OpenCode Go credentials are stored locally under `~/.krawlup`. Changing
+providers during an existing conversation asks before sharing its context with
+the new provider. These safeguards do not prevent you from explicitly asking
+the agent to include sensitive content in a prompt or command.
+
+For the complete coding-agent guide, see
+[Krawlup CLI agent documentation](https://krawlup.com/docs#cli-agent).
 
 Use `/compact` to compact the current conversation, or `/compact 10` through
 `/compact 100` to set the automatic compaction threshold for that model. The

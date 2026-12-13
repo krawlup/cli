@@ -47,6 +47,19 @@ describe('pkce + state', () => {
 })
 
 describe('authorize url', () => {
+  it('requests spend permission only for an explicit agent login', () => {
+    const auth = {
+      authorizationEndpoint: 'https://krawlup.com/oauth/authorize',
+      clientId: 'abc',
+      redirectUri: 'http://127.0.0.1:9999/callback',
+      verifier: newCodeVerifier(),
+      state: 'st4te',
+    }
+    expect(new URL(buildAuthorizeUrl(auth)).searchParams.get('scope')).toBe('read rescan submit')
+    expect(new URL(buildAuthorizeUrl({ ...auth, agent: true })).searchParams.get('scope'))
+      .toBe('read rescan submit agent:spend')
+  })
+
   it('carries code + PKCE S256 + the full consent scope, and NO resource indicator', () => {
     const url = new URL(buildAuthorizeUrl({
       authorizationEndpoint: 'https://krawlup.com/oauth/authorize',

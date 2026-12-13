@@ -7,12 +7,15 @@
  * The oauth token endpoint is contacted directly here (not via the MCP
  * transport) with the persisted clientId and the canonical resource.
  */
+import { randomUUID } from 'node:crypto'
 import {
   assertApiBase,
   defaultApi,
   forgetSession,
   loadSession,
+  loadStoredSession,
   saveSession,
+  withSessionLock,
   type OAuthSession,
   type Session,
 } from '../connect/credentials.js'
@@ -20,16 +23,53 @@ import { discoverMetadata, isRefreshDead, refreshTokens } from './oauth.js'
 import { ReLoginRequired } from './rpc.js'
 
 let current: Session | null = loadSession()
-let inflightRefresh: Promise<void> | null = null
 
 export function getSession(): Session | null {
   return current
 }
 
 export async function setSession(session: Session | null): Promise<void> {
-  current = session
-  if (session) await saveSession(session)
-  else await forgetSession()
+  if (!session) {
+    await takeSessionForLogout()
+  } else if (session.kind === 'key') {
+    current = session
+  } else {
+    const next = { ...session, sessionId: randomUUID() }
+    await withSessionLock(async (assertHeld) => {
+      await saveSession(next, assertHeld)
+      current = next
+    })
+  }
+}
+
+function sameLogin(expected: OAuthSession, stored: OAuthSession | null): stored is OAuthSession {
+  return stored !== null && expected.sessionId === stored.sessionId &&
+    expected.api === stored.api && expected.clientId === stored.clientId
+}
+
+function activeSession(expected: OAuthSession): OAuthSession {
+  const stored = loadStoredSession()
+  if (sameLogin(expected, stored)) return stored
+  if (current === expected) current = null
+  throw new ReLoginRequired()
+}
+
+// Remove the login first so a concurrent refresh cannot rotate its token
+// while logout revokes it. A newer login belongs to a different session.
+export async function takeSessionForLogout(): Promise<OAuthSession | null> {
+  const expected = current
+  if (expected?.kind !== 'oauth') {
+    current = null
+    return null
+  }
+  return withSessionLock(async (assertHeld) => {
+    const stored = loadStoredSession()
+    if (current?.kind === 'oauth' && sameLogin(expected, current)) current = null
+    if (!sameLogin(expected, stored)) return null
+    assertHeld()
+    await forgetSession()
+    return stored
+  })
 }
 
 export function isAuthed(): boolean {
@@ -56,9 +96,12 @@ export async function bearer(): Promise<string> {
   const s = current
   if (!s) throw new ReLoginRequired()
   if (s.kind === 'key') return s.key
-  if (s.expiresAt - 60_000 > Date.now()) return s.accessToken
-  await refreshSession()
-  return (current as OAuthSession).accessToken
+  const stored = activeSession(s)
+  if (stored.expiresAt - 60_000 > Date.now()) {
+    current = stored
+    return stored.accessToken
+  }
+  return refreshSession(s)
 }
 
 /**
@@ -68,40 +111,43 @@ export async function bearer(): Promise<string> {
  */
 export async function forceRefresh(): Promise<void> {
   const s = current
-  if (!s) throw new ReLoginRequired()
-  if (s.kind === 'key') throw new ReLoginRequired() // a static key that 401s is simply dead
-  inflightRefresh ??= doRefresh(s).finally(() => {
-    inflightRefresh = null
-  })
-  return inflightRefresh
+  if (s?.kind !== 'oauth') throw new ReLoginRequired()
+  await refreshSession(s)
 }
 
-async function doRefresh(s: OAuthSession): Promise<void> {
-  try {
-    const m = await metadata(s.api)
-    const tokens = await refreshTokens({
-      tokenEndpoint: m.token_endpoint,
-      clientId: s.clientId,
-      refreshToken: s.refreshToken,
-    })
-    const next: OAuthSession = { ...s, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, expiresAt: Date.now() + tokens.expiresIn * 1000 }
-    await setSession(next)
-  } catch (e) {
-    if (isRefreshDead(e)) {
-      await setSession(null)
+function refreshSession(expected: OAuthSession): Promise<string> {
+  return withSessionLock(async (assertHeld) => {
+    const stored = activeSession(expected)
+    if (stored.refreshToken !== expected.refreshToken && stored.expiresAt > Date.now()) {
+      current = stored
+      return stored.accessToken
+    }
+    const m = await metadata(stored.api)
+    const assertVersion = () => {
+      assertHeld()
+      if (activeSession(stored).refreshToken !== stored.refreshToken) throw new ReLoginRequired()
+    }
+    assertVersion()
+    let tokens: Awaited<ReturnType<typeof refreshTokens>>
+    try {
+      tokens = await refreshTokens({ tokenEndpoint: m.token_endpoint, clientId: stored.clientId, refreshToken: stored.refreshToken })
+    } catch (error) {
+      if (!isRefreshDead(error)) throw error
+      assertVersion()
+      await forgetSession()
+      current = null
       throw new ReLoginRequired()
     }
-    throw e
-  }
-}
-
-async function refreshSession(): Promise<void> {
-  const s = current
-  if (!s || s.kind !== 'oauth') return
-  inflightRefresh ??= doRefresh(s).finally(() => {
-    inflightRefresh = null
+    const next: OAuthSession = {
+      ...stored,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresAt: Date.now() + tokens.expiresIn * 1000,
+    }
+    await saveSession(next, assertVersion)
+    current = next
+    return next.accessToken
   })
-  return inflightRefresh
 }
 
 /** Validate an api base early (login and env overrides flow through here). */

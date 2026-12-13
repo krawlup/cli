@@ -173,6 +173,7 @@ async function argvMode(): Promise<void> {
         const outOn = colorEnabled()
         const out = await runLogin({
           apiBase: args.find((arg) => arg !== '--agent'),
+          agent: args.includes('--agent'),
           onUrl: (url, opened) =>
             console.log(
               opened

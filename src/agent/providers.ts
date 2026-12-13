@@ -2,7 +2,7 @@ import { randomUUID, createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { bearer, getSession } from '../api/session.js'
+import { bearer, forceRefresh, getSession } from '../api/session.js'
 import { CLI_VERSION } from '../lib/version.js'
 import type { ProviderId, Model, Turn, Result } from './contracts.js'
 
@@ -12,7 +12,8 @@ const origin = 'https://opencode.ai'
 const base = origin + '/inference/go/v1'
 const ua = 'krawlup-cli/' + CLI_VERSION
 const goKey = () => {
-  if (process.env.OPENCODE_GO_API_KEY) return process.env.OPENCODE_GO_API_KEY.trim()
+  const envKey = process.env.OPENCODE_GO_API_KEY?.trim()
+  if (envKey) return envKey
   try {
     return readFileSync(keyPath, 'utf8').trim()
   } catch {
@@ -30,16 +31,31 @@ const headers = (key: string) => ({
   'user-agent': ua,
   'content-type': 'application/json',
 })
+export function forgeUrl(api: string, path: string): string {
+  const prefix = new URL(api).hostname === 'api.krawlup.com' ? '' : '/api'
+  return api.replace(/\/+$/, '') + prefix + '/agent/v1/' + path
+}
+
 async function hosted(path: string, body?: object, signal?: AbortSignal) {
   const session = getSession()
   if (!session) throw new Error('Sign in using krawlup login --agent')
-  const res = await fetch(session.api.replace(/\/+$/, '') + '/api/agent/v1/' + path, {
+  const url = forgeUrl(session.api, path)
+  const payload = body ? JSON.stringify(body) : undefined
+  const request = (token: string) => fetch(url, {
     method: body ? 'POST' : 'GET',
     redirect: 'error',
-    headers: headers(await bearer()),
-    body: body ? JSON.stringify(body) : undefined,
+    headers: headers(token),
+    body: payload,
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000),
   })
+  const token = await bearer()
+  let res = await request(token)
+  if (res.status === 401 && session.kind === 'oauth') {
+    signal?.throwIfAborted()
+    await res.body?.cancel().catch(() => {})
+    if (await bearer() === token) await forceRefresh()
+    res = await request(await bearer())
+  }
   if (!res.ok) {
     if ([401, 403].includes(res.status))
       throw new Error('Check your paid subscription and run krawlup login --agent to authorize Forge.')
@@ -58,6 +74,7 @@ export async function usage(): Promise<string> {
   ].join('\n')
 }
 async function forge(turn: Turn, onText: (text: string) => void, signal?: AbortSignal): Promise<Result> {
+  signal?.throwIfAborted()
   const requestId = randomUUID()
   const path = 'tasks/' + encodeURIComponent(turn.taskId) + '/'
   const data = Buffer.from(JSON.stringify(turn)).toString('base64')
@@ -299,6 +316,10 @@ export async function readGoStream(response: Response, onText: (chunk: string) =
       const event = JSON.parse(data)
       if (event.error || ['error', 'response.failed', 'response.incomplete'].includes(event.type))
         throw new Error('OpenCode Go could not complete this response.')
+      if (event.choices?.[0]?.finish_reason === 'length' ||
+          ['max_tokens', 'model_context_window_exceeded'].includes(event.delta?.stop_reason)) {
+        throw new Error('OpenCode Go reached the model output limit before completing this response.')
+      }
       const delta =
         event.choices?.[0]?.delta?.content ??
         (event.type === 'response.output_text.delta' ? event.delta : event.delta?.text)

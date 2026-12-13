@@ -11,7 +11,7 @@
  *      ports per RFC 8252 §7.3)
  *   3. start a loopback HTTP listener on an ephemeral port
  *   4. open the browser at /oauth/authorize with PKCE (S256) and
- *      scope="read rescan submit" — the consent screen shows exactly that
+ *      scope="read rescan submit" — plus agent:spend for an explicit Forge login
  *   5. catch the ?code= redirect, exchange it (with the verifier) for
  *      access + refresh tokens
  * Refresh tokens rotate on every use server-side; refreshSession() stores
@@ -197,6 +197,7 @@ export function buildAuthorizeUrl(input: {
   redirectUri: string
   verifier: string
   state: string
+  agent?: boolean
 }): string {
   // No RFC 8707 `resource` parameter: the API accepts several spellings of
   // its own URL but none covers both possible API bases (site origin vs API
@@ -206,7 +207,7 @@ export function buildAuthorizeUrl(input: {
     response_type: 'code',
     client_id: input.clientId,
     redirect_uri: input.redirectUri,
-    scope: process.argv.includes('--agent') ? SCOPES + ' agent:spend' : SCOPES,
+    scope: input.agent ? SCOPES + ' agent:spend' : SCOPES,
     state: input.state,
     code_challenge: codeChallenge(input.verifier),
     code_challenge_method: 'S256',
@@ -331,6 +332,7 @@ export function pickClientId(
  */
 export async function browserLogin(input: {
   metadata: ServerMetadata
+  agent?: boolean
   /** A previously persisted client_id — reused when the server still knows it. */
   priorClientId?: string
   onAuthorizeUrl: (url: string) => void
@@ -359,6 +361,7 @@ export async function browserLogin(input: {
       redirectUri,
       verifier,
       state,
+      agent: input.agent,
     })
     input.onAuthorizeUrl(authorizeUrl)
 
