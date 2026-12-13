@@ -74,7 +74,7 @@ function helpText(cfg: ScanConfig): string {
 
   krawlup                  interactive mode (requires a terminal)
   krawlup help             this screen (also: --help, -h, or bare krawlup)
-  krawlup login            sign in with your browser (OAuth)
+  krawlup login            sign in with your browser (OAuth; --agent for Forge)
   krawlup logout           revoke + forget this session
   krawlup report <domain>  ${reportLead}, no login (${allowance}; --md for markdown)
                            signed-in beta testers scan without a limit
@@ -96,6 +96,13 @@ function helpText(cfg: ScanConfig): string {
   krawlup unpublish <product>         private
   krawlup snippet <product>           analytics tag
   krawlup subscription                plan, status, usage
+
+  krawlup agent                       interactive coding agent (agent --help)
+  krawlup ask <prompt>                answer with project evidence
+  krawlup plan <prompt>               prepare a read-only implementation plan
+  krawlup fix <prompt>                make and verify project edits
+  krawlup usage                       Forge coding usage
+  krawlup balance                     Forge coding credits
 ${LOCAL_HELP_BLOCK}
   --json                   machine-readable output on data commands
   --help, -h               this page
@@ -149,6 +156,14 @@ async function argvMode(): Promise<void> {
         await refreshScanConfig()
         console.log(helpText(scanConfig.get()))
         return
+      case 'agent':
+      case 'ask':
+      case 'plan':
+      case 'fix':
+      case 'usage':
+      case 'balance':
+        await (await import('./agent/terminal.js')).runAgentCommand(cmd, args, wantsJson)
+        return
       case 'menu':
         // /menu is a TUI command — argv mode has no menu to reopen.
         console.error('menu is interactive — run krawlup with no arguments')
@@ -157,7 +172,7 @@ async function argvMode(): Promise<void> {
       case 'login': {
         const outOn = colorEnabled()
         const out = await runLogin({
-          apiBase: args[0],
+          apiBase: args.find((arg) => arg !== '--agent'),
           onUrl: (url, opened) =>
             console.log(
               opened

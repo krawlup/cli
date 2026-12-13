@@ -206,7 +206,7 @@ export function buildAuthorizeUrl(input: {
     response_type: 'code',
     client_id: input.clientId,
     redirect_uri: input.redirectUri,
-    scope: SCOPES,
+    scope: process.argv.includes('--agent') ? SCOPES + ' agent:spend' : SCOPES,
     state: input.state,
     code_challenge: codeChallenge(input.verifier),
     code_challenge_method: 'S256',
