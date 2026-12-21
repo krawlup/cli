@@ -58,7 +58,7 @@ async function readBody(res: Response, capBytes: number): Promise<{ body: string
       const { done, value } = await reader.read()
       if (done) break
       received += value.byteLength
-      if (received >= capBytes) {
+      if (received > capBytes) {
         const capped = value.subarray(0, Math.max(0, value.byteLength - (received - capBytes)))
         body += decoder.decode(capped, { stream: false })
         truncated = true
@@ -100,6 +100,7 @@ export async function localFetch(rawUrl: string, opts: LocalFetchOptions = {}): 
     })
 
     if (res.status >= 300 && res.status < 400) {
+      void res.body?.cancel().catch(() => {})
       const location = res.headers.get('location')
       if (!location) {
         return { url: current, status: res.status, headers: headersRecord(res), body: '', truncated: false, redirectChain: chain }
@@ -124,4 +125,25 @@ export async function localFetch(rawUrl: string, opts: LocalFetchOptions = {}): 
 
   // Redirect cap exhausted: report the last hop's status as a too-deep chain.
   throw new Error(`more than ${maxRedirects} redirects: ${current}`)
+}
+
+export function isChallenge(response: { headers?: Record<string, string>; body: string }): boolean {
+  if (response.headers?.['cf-mitigated']?.trim().toLowerCase() === 'challenge') return true
+  const head = response.body.slice(0, 32_768)
+  return /<title\b[^>]*>\s*Just a moment(?:\.{3}|…)?\s*<\/title>/i.test(head)
+    && /window\._cf_chl_opt\s*=|\/cdn-cgi\/challenge-platform\//i.test(head)
+}
+
+export function mediaType(page: FetchPageResult): string {
+  return page.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+}
+
+export function documentProblem(page: FetchPageResult, allowText: boolean): { reason: string; challenge?: boolean } | undefined {
+  if (isChallenge(page)) return { reason: 'Bot challenge instead of page content', challenge: true }
+  if (page.status !== 200) return { reason: 'HTTP ' + page.status }
+  if (page.truncated) return { reason: 'Incomplete response' }
+  if (!page.body.trim()) return { reason: 'Empty response' }
+  const type = mediaType(page)
+  if (type && type !== 'text/html' && type !== 'application/xhtml+xml'
+    && !(allowText && (type === 'text/plain' || type === 'text/markdown'))) return { reason: 'Unsupported content type ' + type }
 }

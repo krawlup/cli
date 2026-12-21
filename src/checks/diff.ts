@@ -4,11 +4,12 @@
  * Snapshots live in ~/.krawlup/snapshots/ keyed by host + path hash, and the
  * storage dir is injectable so the semantics are testable offline.
  */
-import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { ensurePrivateDirectory, missing, withStorageLock } from '../agent/sealed-storage.js'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import { stripHtmlToLines, extractTitle } from './html.js'
+import { parsePage, stripHtmlToLines, extractTitle } from './html.js'
 import type { Check, Section } from './verdict.js'
 
 /** Text stored per snapshot — beyond this, only the hash verdict survives. */
@@ -31,15 +32,16 @@ export function snapshotPath(dir: string, url: string): string {
   return path.join(dir, `${u.host.replace(/[^a-z0-9.-]/gi, '_')}-${key}.json`)
 }
 
-export function makeSnapshot(url: string, html: string): PageSnapshot {
-  const text = stripHtmlToLines(html).slice(0, SNAPSHOT_TEXT_CAP)
+export function makeSnapshot(url: string, html: string, plainText = false): PageSnapshot {
+  const doc = plainText ? null : parsePage(html)
+  const text = doc ? stripHtmlToLines(doc) : html.trim()
   return {
     url,
     savedAt: new Date().toISOString(),
-    title: extractTitle(html),
+    title: doc ? extractTitle(doc) : null,
     wordCount: text ? text.split(/\s+/).length : 0,
     textSha256: createHash('sha256').update(text).digest('hex'),
-    text,
+    text: text.slice(0, SNAPSHOT_TEXT_CAP),
   }
 }
 
@@ -47,16 +49,42 @@ export async function loadSnapshot(dir: string, url: string): Promise<PageSnapsh
   try {
     const raw = await readFile(snapshotPath(dir, url), 'utf-8')
     const snap = JSON.parse(raw) as PageSnapshot
-    if (typeof snap?.textSha256 !== 'string') return null
+    if (typeof snap?.text !== 'string' || snap.text.length > SNAPSHOT_TEXT_CAP ||
+        typeof snap.url !== 'string' || snapshotPath(dir,snap.url)!==snapshotPath(dir,url) ||
+        typeof snap.savedAt !== 'string' || !Number.isFinite(Date.parse(snap.savedAt)) ||
+        (snap.title!==null && typeof snap.title!=='string') || !Number.isSafeInteger(snap.wordCount) || snap.wordCount<0 ||
+        typeof snap.textSha256 !== 'string' || !/^[\da-f]{64}$/.test(snap.textSha256) ||
+        (snap.text.length<SNAPSHOT_TEXT_CAP && createHash('sha256').update(snap.text).digest('hex')!==snap.textSha256))
+      throw new Error('Invalid snapshot')
     return snap
-  } catch {
-    return null
+  } catch (error) {
+    if (missing(error)) return null
+    throw new Error('Cannot read the saved baseline. Check the snapshot or use --reset to replace it.', {cause:error})
   }
 }
 
+async function writeSnapshot(dir:string,snap:PageSnapshot,assertHeld:()=>void) {
+  const file=snapshotPath(dir,snap.url)
+  const temp=file+'.'+randomUUID()+'.tmp'
+  try {
+    await writeFile(temp,JSON.stringify(snap),{flag:'wx',mode:0o600})
+    assertHeld()
+    await rename(temp,file)
+  } finally { await unlink(temp).catch(()=>{}) }
+}
+
+// Serialize the local read/replace only. No lease is held while fetching.
+export async function exchangeSnapshot(dir:string,snap:PageSnapshot,reset=false) {
+  await ensurePrivateDirectory(dir,true)
+  return withStorageLock(snapshotPath(dir,snap.url),async assertHeld=>{
+    const previous=reset ? null : await loadSnapshot(dir,snap.url)
+    await writeSnapshot(dir,snap,assertHeld)
+    return previous
+  })
+}
+
 export async function saveSnapshot(dir: string, snap: PageSnapshot): Promise<void> {
-  await mkdir(dir, { recursive: true })
-  await writeFile(snapshotPath(dir, snap.url), JSON.stringify(snap), 'utf-8')
+  await exchangeSnapshot(dir,snap,true)
 }
 
 export interface DiffResult {
@@ -167,7 +195,9 @@ export function judgeDiff(d: DiffResult, prevSavedAt: string | null): Section {
       id: 'snapshot',
       label: 'Drift',
       status: 'fail',
-      detail: `Changed since ${prevSavedAt.slice(0, 10)}: ${d.added.length} line${d.added.length === 1 ? '' : 's'} added, ${d.removed.length} removed${d.titleChanged ? ' — TITLE changed' : ''} (${d.wordDelta >= 0 ? '+' : ''}${d.wordDelta} words).`,
+      detail: d.hashOnly
+        ? 'Content changed since ' + prevSavedAt.slice(0,10) + '. The text exceeds the stored preview, so line changes are unavailable.' + (d.titleChanged ? ' Title changed.' : '')
+        : `Changed since ${prevSavedAt.slice(0, 10)}: ${d.added.length} line${d.added.length === 1 ? '' : 's'} added, ${d.removed.length} removed${d.titleChanged ? ' — TITLE changed' : ''} (${d.wordDelta >= 0 ? '+' : ''}${d.wordDelta} words).`,
     },
   ]
   for (const line of d.removed.slice(0, 10)) {

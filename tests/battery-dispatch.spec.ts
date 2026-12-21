@@ -4,10 +4,11 @@
  * parsed), the composed `check` with fully injected IO, and the diff
  * orchestration against a real tmpdir. No network anywhere.
  */
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
+import { snapshotPath } from '../src/checks/diff.js'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import {
   localUsage,
   renderLocalJson,
@@ -17,7 +18,7 @@ import {
   UsageError,
   type LocalIo,
 } from '../src/commands/local.js'
-import type { FetchPageResult } from '../src/checks/net.js'
+import { localFetch, type FetchPageResult } from '../src/checks/net.js'
 
 const page = (over: Partial<FetchPageResult> = {}): FetchPageResult => ({
   url: 'https://example.com/',
@@ -265,4 +266,136 @@ describe('text --as-bot', () => {
     expect(seenUa).toContain('GPTBot')
     expect(r.meta.asBot).toBe(true)
   })
+})
+
+it.each([[200,false,'fail'],[200,true,'unknown'],[429,false,'unknown'],[503,false,'unknown'],[206,false,'unknown']] as const)(
+  'reads robots once and distinguishes incomplete results (%#)',async(status,truncated,expected)=>{
+    let calls=0
+    const result=await runLocalCommand('robots',['example.com','--agent','GPTBot'],io({
+      fetchPage:async()=>({...page(),status,truncated,body:++calls===1?'User-agent: *\nDisallow: /':'User-agent: *\nAllow: /'}),
+    }))
+    expect(calls).toBe(1)
+    expect(result.sections[0].checks[0].status).toBe(expected)
+    if (expected==='fail') expect(result.sections[0].checks.find(c=>c.id==='agent')?.status).toBe('fail')
+  })
+
+describe('targeted robots verdicts',()=>{
+  const rules='User-agent: GPTBot\nDisallow: /\nUser-agent: *\nDisallow: /docs?private=1$'
+  const ctx=io({fetchPage:async()=>page({body:rules})})
+  it('scopes summaries and exit codes to the requested path and agent',async()=>{
+    const result=await runLocalCommand('robots',['https://example.com/docs','--agent','OAI-SearchBot'],ctx)
+    expect(result.exit).toBe(0)
+    expect(result.summary).toEqual({pass:1,fail:0,warn:0,unknown:0})
+    expect(result.meta.path).toBe('/docs')
+    expect(renderLocalText(result)).toContain('MAY fetch /docs')
+    expect(renderLocalMarkdown(result)).not.toContain('GPTBot')
+    expect((await runLocalCommand('robots',['example.com','--agent','GPTBot'],ctx)).exit).toBe(1)
+    expect((await runLocalCommand('robots',['example.com','--agent','OAI-SearchBot','--path','/docs?private=1'],ctx)).exit).toBe(1)
+    expect((await runLocalCommand('robots',['example.com'],ctx)).exit).toBe(1)
+  })
+  it.each([404,429,503,200])('always emits an agent record for HTTP %i',async status=>{
+    const r=await runLocalCommand('robots',['example.com','--agent','GPTBot'],io({fetchPage:async()=>page({status})}))
+    expect(r.sections[0].checks).toMatchObject([{id:'agent',status:status===404?'pass':'unknown'}])
+  })
+  it.each([['--path','/docs'],['--agent','GPTBot','--path','docs'],['--agent','GPTBot','--path','//other.com'],
+    ['--agent','GPTBot','--agent','OAI-SearchBot'],['--agent','   '],['--constructor','test'],['second.example.com']])('rejects ambiguous arguments %j before fetching',async(...flags)=>{
+    let reads=0
+    await expect(runLocalCommand('robots',['example.com',...flags],io({fetchPage:async()=>{reads++;return page()}}))).rejects.toBeInstanceOf(UsageError)
+    expect(reads).toBe(0)
+  })
+})
+
+it.each([[503,false],[404,false],[206,false],[200,true]] as const)('keeps a good diff baseline across a failed response and reset %i %s',async(status,truncated)=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'krawlup-preserve-'))
+  try {
+    let response=page()
+    const run=(...extra:string[])=>runLocalCommand('diff',['example.com',...extra],io({snapshotDir:dir,fetchPage:async()=>response}))
+    const original=await run()
+    response=page({status,truncated,body:'Error document'})
+    for(const result of [await run(),await run('--reset')]){
+      expect(result.exit).toBe(1)
+      expect(result.meta.savedAt).toBeUndefined()
+    }
+    response=page()
+    expect((await run()).meta).toMatchObject({changed:false,prevSavedAt:original.meta.savedAt})
+  } finally {await rm(dir,{recursive:true,force:true})}
+})
+
+it('serializes concurrent baseline updates and requires reset to replace damaged state',async()=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'krawlup-race-'))
+  try {
+    const run=(...extra:string[])=>runLocalCommand('diff',['example.com',...extra],io({snapshotDir:dir}))
+    const batch=await Promise.all(Array.from({length:8},()=>run()))
+    expect(batch.filter(r=>r.meta.baseline)).toHaveLength(1)
+    expect(batch.filter(r=>r.meta.changed===false)).toHaveLength(7)
+    const file=snapshotPath(dir,'https://example.com/')
+    await writeFile(file,'{"url":')
+    const failed=await run()
+    expect(failed.exit).toBe(1)
+    expect(failed.sections[0].checks[0].detail).toContain('--reset')
+    expect(await readFile(file,'utf8')).toBe('{"url":')
+    expect((await run('--reset')).exit).toBe(0)
+    expect((await run()).meta.changed).toBe(false)
+  }finally{await rm(dir,{recursive:true,force:true})}
+})
+
+describe('page evidence', () => {
+  it.each([
+    page({ status: 404 }), page({ status: 206 }), page({ status: 503 }),
+    page({ truncated: true }), page({ body: ' ' }),
+    page({ headers: { 'content-type': 'application/json' } }),
+    page({ headers: { 'cf-mitigated': 'challenge' } }),
+    page({ body: '<title>Just a moment...</title><script>window._cf_chl_opt={}</script>' }),
+  ])('skips document checks and protects the baseline (%#)', async response => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'kr-page-'))
+    try {
+      const deps = io({ snapshotDir: dir, fetchPage: async () => response })
+      for (const cmd of ['schema', 'og', 'text', 'links', 'check']) {
+        const r = await runLocalCommand(cmd, ['example.com'], deps)
+        expect(r.sections.map(s => s.id)).toContain('page')
+        expect(r.sections.some(s => ['schema', 'og', 'text', 'links'].includes(s.id))).toBe(false)
+      }
+      const result = await runLocalCommand('diff', ['example.com', '--reset'], deps)
+      expect(result.exit).toBe(1)
+      expect(result.meta.savedAt).toBeUndefined()
+    } finally { await rm(dir, { recursive: true, force: true }) }
+  })
+
+  it('keeps text and measured headers available, without treating articles as challenges', async () => {
+    const run = (cmd: string, response: FetchPageResult) =>
+      runLocalCommand(cmd, ['example.com'], io({ fetchPage: async () => response }))
+    expect((await run('headers', page({ truncated: true }))).sections[0].id).toBe('headers')
+    expect((await run('headers', page({ headers: { 'cf-mitigated': 'challenge' } }))).summary.unknown).toBe(1)
+    expect((await run('text', page({ headers: { 'content-type': 'text/plain' }, body: 'A short guide' }))).sections[0].id).toBe('text')
+    expect((await run('og', page({ body: '<title>How to fix a CAPTCHA</title>window._cf_chl_opt' }))).sections[0].id).toBe('og')
+  })
+})
+
+it('uses the injected probe and separates blocked destinations from broken ones', async () => {
+  const calls: string[] = []
+  const r = await runLocalCommand('links', ['example.com'], io({ fetchPage: async url => {
+    calls.push(url)
+    if (url.endsWith('/blocked')) return page({ url, headers: { 'cf-mitigated': 'challenge' } })
+    if (url.endsWith('/slow')) return page({ url, status: 429 })
+    return page({ url, body: '<a href="/blocked">Blocked</a><a href="/slow">Busy</a>' })
+  } }))
+  expect(calls).toHaveLength(3)
+  expect(r.sections[0].checks[0]).toMatchObject({ id: 'links', status: 'unknown' })
+  expect(r.summary).toMatchObject({ unknown: 3, pass: 0, fail: 0 })
+})
+
+it('releases redirect bodies and detects truncation only after exceeding the cap', async () => {
+  const cancel = vi.fn()
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status: 302, headers: { location: '/docs' } }))
+    .mockResolvedValueOnce(new Response('1234'))
+    .mockResolvedValueOnce(new Response('12345'))
+  vi.stubGlobal('fetch', fetch)
+  try {
+    expect(await localFetch('https://example.com', { capBytes: 4 })).toMatchObject({
+      body: '1234', truncated: false, redirectChain: ['https://example.com/docs'],
+    })
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(await localFetch('https://example.com', { capBytes: 4 })).toMatchObject({ body: '1234', truncated: true })
+  } finally { vi.unstubAllGlobals() }
 })

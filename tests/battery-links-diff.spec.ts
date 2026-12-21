@@ -1,5 +1,5 @@
 /**
- * The links probe (fake fetcher: statuses, sorting, mixed content, the cap)
+ * The links probe (fake fetcher: statuses, sorting, HTTP navigation, the cap)
  * and the diff snapshots (baseline → drift → unchanged, with real LCS hunks
  * and the over-cap hash-only degradation) — all offline.
  */
@@ -32,7 +32,7 @@ describe('checkPageLinks', () => {
     expect(r.links.map((l) => l.status)).toEqual([503, 200, 404, null])
   })
 
-  it('flags mixed content only on https pages, without fetching the offenders twice', async () => {
+  it('flags HTTP navigation only on https pages, without fetching the offenders twice', async () => {
     const fetcher = async (url: string) => link(url, 200)
     const r = await checkPageLinks('<a href="http://insecure.com/x">x</a>', 'https://example.com/', fetcher)
     expect(r.mixed).toEqual(['http://insecure.com/x'])
@@ -75,9 +75,9 @@ describe('judgeLinks', () => {
     expect(warn.detail).toContain('https://final/')
   })
 
-  it('mixed content is a fail with the fix', () => {
+  it('HTTP navigation is advisory', () => {
     const sec = judgeLinks({ checked: 1, total: 1, links: [link('http://x/', 200)], mixed: ['http://x/'] }, 'https://example.com/')
-    expect(sec.checks.find((c) => c.id === 'mixed-content')!.status).toBe('fail')
+    expect(sec.checks.find((c) => c.id === 'mixed-content')!.status).toBe('warn')
   })
 })
 
@@ -163,4 +163,29 @@ describe('diff snapshots', () => {
     const raw = JSON.parse(await readFile(snapshotPath(dir, 'https://example.com/pricing?plan=2'), 'utf-8'))
     expect(Object.keys(raw).sort()).toEqual(['savedAt', 'text', 'textSha256', 'title', 'url', 'wordCount'])
   })
+})
+
+it('detects changes beyond the stored prefix and counts the entire page',()=>{
+  const prefix='word '.repeat(41000)
+  const make=(end:string)=>makeSnapshot('https://example.com/',prefix+end)
+  const original=make('ending')
+  expect(original.text.length).toBe(200000)
+  const change=diffSnapshots(original,make('another ending'))
+  expect(change).toMatchObject({changed:true,hashOnly:true,wordDelta:1})
+  expect(judgeDiff(change,original.savedAt).checks[0].detail).not.toContain('0 lines added')
+})
+
+it('uses the document base and only navigable links', async () => {
+  const html = `<base href="/docs/"><!--<a href="/comment">--><script>'<a href="/script">'</script>
+    <a href = guide>Guide</a><a data-href="/fake">No link</a><a href='guide#fragment'>Again</a>`
+  const r = await checkPageLinks(html, 'https://example.com/', async url => link(url, 200))
+  expect(r.links.map(l => l.url)).toEqual(['https://example.com/docs/guide'])
+})
+
+it('tracks edits to expandable answers while excluding hidden placeholders', () => {
+  const snapshot = (answer: string, placeholder: string) => makeSnapshot('https://example.com/',
+    '<details><summary>Question</summary><p>' + answer + '</p></details><p hidden>' + placeholder + '</p>')
+  const before = snapshot('First answer', 'Initial')
+  expect(diffSnapshots(before, snapshot('First answer', 'Changed')).changed).toBe(false)
+  expect(diffSnapshots(before, snapshot('New answer', 'Initial')).added).toEqual(['New answer'])
 })

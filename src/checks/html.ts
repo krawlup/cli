@@ -1,69 +1,67 @@
-/**
- * HTML extraction for the local battery — the strip-to-text and JSON-LD
- * rules are derived from the server's (insights-provider.ts / seo-crawl.ts):
- * the JSON-LD context rules are exact ports; the strip adds comment removal
- * and entity decoding, which only ever removes text a browser would not
- * render anyway. No DOM parser: the battery is a zero-dependency binary.
- */
+import { explicitlyHidden } from '../lib/html-visibility.js'
+import { parse, type DefaultTreeAdapterMap } from 'parse5'
 
-/** Visible text: scripts, styles and tags dropped, whitespace collapsed. */
-export function stripHtmlToText(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\s+/g, ' ')
-    .trim()
+type Node = DefaultTreeAdapterMap['node']
+type Element = DefaultTreeAdapterMap['element']
+export type HtmlInput = string | { root: DefaultTreeAdapterMap['document']; length: number }
+
+// A composed audit owns one document. Do not retain the tree between requests.
+export function parsePage(html: HtmlInput) {
+  return typeof html === 'string' ? { root: parse(html), length: html.length } : html
 }
 
-/** Like stripHtmlToText, but each tag boundary becomes a NEWLINE — the
- *  line-per-block shape the drift diff needs (a collapsed one-line strip
- *  would make every edit one giant line). */
-export function stripHtmlToLines(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<[^>]+>/gi, '\n')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .split('\n')
-    .map((line) => line.replace(/\s+/g, ' ').trim())
-    .filter(Boolean)
-    .join('\n')
+function attr(node: Element, name: string) {
+  return node.attrs.find(a => a.name === name)?.value
 }
 
-const isSchemaContext = (ctx: unknown): boolean => {
-  if (typeof ctx === 'string') return /schema\.org/i.test(ctx)
-  if (ctx && typeof ctx === 'object') {
-    const vocab = (ctx as Record<string, unknown>)['@vocab']
-    return typeof vocab === 'string' && /schema\.org/i.test(vocab)
-  }
-  return false
-}
-
-function jsonLdBlocks(html: string): unknown[] {
-  const parsed: unknown[] = []
-  const re = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi
-  for (const m of html.matchAll(re)) {
-    try {
-      parsed.push(JSON.parse((m[1] ?? '').trim()))
-    } catch {
-      // malformed JSON-LD — contributes nothing (a crawler sees the same)
+// Iterative document order, excluding template contents and non-HTML namespaces.
+function* walk(root: Node, mode: 'all' | 'outline' | 'text' = 'all'): Generator<Node> {
+  const stack = [root]
+  while (stack.length) {
+    const node = stack.pop()!
+    if ('tagName' in node) {
+      if (node.namespaceURI !== 'http://www.w3.org/1999/xhtml' || node.tagName === 'template') continue
+      if (mode !== 'all') {
+        if (['script', 'style', 'noscript', 'iframe'].includes(node.tagName)) continue
+        if ((node.attrs.length || node.tagName === 'dialog') && explicitlyHidden(node.tagName, new Map(node.attrs.map(a => [a.name, a.value])))) continue
+        // Disclosure answers remain extractable and changes matter for diff.
+        if (mode === 'outline' && node.tagName === 'details' && attr(node, 'open') === undefined) {
+          const summary = node.childNodes.find(n => 'tagName' in n && n.tagName === 'summary')
+          if (summary) stack.push(summary)
+          continue
+        }
+      }
+    }
+    yield node
+    if ('childNodes' in node) {
+      for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push(node.childNodes[i]!)
     }
   }
-  return parsed
+}
+
+function* textParts(root: Node): Generator<string> {
+  for (const node of walk(root, 'text')) if ('value' in node) yield node.value
+}
+
+function normalizedText(root: Node): string {
+  return [...textParts(root)].join(' ').replace(/\s+/g, ' ').trim()
+}
+
+export function stripHtmlToText(html: HtmlInput): string {
+  return normalizedText(parsePage(html).root)
+}
+
+export function stripHtmlToLines(html: HtmlInput): string {
+  return [...textParts(parsePage(html).root)].join('\n').split('\n')
+    .map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n')
+}
+
+function isSchemaContext(ctx: unknown): boolean {
+  const contexts = Array.isArray(ctx) ? ctx : [ctx]
+  return contexts.some(item => {
+    const value = item && typeof item === 'object' ? item['@vocab'] : item
+    return typeof value === 'string' && /^https?:\/\/(?:www\.)?schema\.org(?:\/|$)/i.test(value.trim())
+  })
 }
 
 export interface JsonLdNode {
@@ -71,27 +69,51 @@ export interface JsonLdNode {
   node: Record<string, unknown>
 }
 
-/** All schema.org-typed nodes, including @graph members and @type arrays. */
-export function extractJsonLdNodes(html: string): JsonLdNode[] {
-  const out: JsonLdNode[] = []
-  const collect = (node: unknown, inSchema: boolean): void => {
-    if (!node || typeof node !== 'object') return
-    if (Array.isArray(node)) {
-      node.forEach((n) => collect(n, inSchema))
-      return
-    }
-    const obj = node as Record<string, unknown>
-    const schema = inSchema || isSchemaContext(obj['@context'])
-    if (schema && obj['@type'] != null) {
-      const types = Array.isArray(obj['@type']) ? obj['@type'] : [obj['@type']]
-      for (const t of types) {
-        if (typeof t === 'string') out.push({ type: t, node: obj })
+export function structuredData(html: HtmlInput) {
+  const nodes: JsonLdNode[] = []
+  const microdata = new Set<string>()
+  let invalid = 0
+  let blocks = 0
+  for (const element of walk(parsePage(html).root)) {
+    if (!('tagName' in element)) continue
+    if (attr(element, 'itemscope') !== undefined) {
+      for (const type of attr(element, 'itemtype')?.split(/\s+/) ?? []) {
+        if (isSchemaContext(type)) microdata.add(type.split('/').pop()!)
       }
     }
-    if (obj['@graph']) collect(obj['@graph'], schema)
+    if (element.tagName !== 'script' || attr(element, 'type')?.split(';')[0]?.trim().toLowerCase() !== 'application/ld+json') continue
+    blocks++
+    const raw = element.childNodes.map(n => 'value' in n ? n.value : '').join('')
+    const pending: { value: unknown; inherited: boolean }[] = []
+    try {
+      pending.push({ value: JSON.parse(raw.trim()), inherited: false })
+    } catch {
+      invalid++
+      continue
+    }
+    while (pending.length) {
+      const { value, inherited } = pending.pop()!
+      if (!value || typeof value !== 'object') continue
+      if (Array.isArray(value)) {
+        for (let i = value.length - 1; i >= 0; i--) pending.push({ value: value[i], inherited })
+        continue
+      }
+      const node = value as Record<string, unknown>
+      const schema = '@context' in node ? isSchemaContext(node['@context']) : inherited
+      if (schema) {
+        const types = node['@type']
+        for (const type of new Set(Array.isArray(types) ? types : [types])) {
+          if (typeof type === 'string' && type.trim()) nodes.push({ type: type.trim(), node })
+        }
+      }
+      if (node['@graph']) pending.push({ value: node['@graph'], inherited: schema })
+    }
   }
-  for (const block of jsonLdBlocks(html)) collect(block, false)
-  return out
+  return { nodes, invalid, blocks, microdata }
+}
+
+export function extractJsonLdNodes(html: HtmlInput): JsonLdNode[] {
+  return structuredData(html).nodes
 }
 
 /** Extract @type values (deduped) — the same facts the scan's AEO check reports. */
@@ -107,33 +129,29 @@ export interface MetaTag {
 }
 
 /** All <meta> tags with their attributes, tolerant of attribute order. */
-export function extractMetaTags(html: string): MetaTag[] {
+export function extractMetaTags(html: HtmlInput): MetaTag[] {
   const out: MetaTag[] = []
-  for (const m of html.matchAll(/<meta\b[^>]*>/gi)) {
-    const tag = m[0] ?? ''
-    const attr = (name: string): string | undefined =>
-      new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(tag)?.slice(1).find((v) => v != null)
-    const name = attr('name')
-    const property = attr('property')
-    const itemprop = attr('itemprop')
-    if (!name && !property && !itemprop) continue
-    out.push({ name, property, itemprop, content: attr('content') })
+  for (const node of walk(parsePage(html).root)) {
+    if (!('tagName' in node) || node.tagName !== 'meta') continue
+    const name = attr(node, 'name')
+    const property = attr(node, 'property')
+    const itemprop = attr(node, 'itemprop')
+    if (name || property || itemprop) out.push({ name, property, itemprop, content: attr(node, 'content') })
   }
   return out
 }
 
-/** First <title> text. */
-export function extractTitle(html: string): string | null {
-  return /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.replace(/\s+/g, ' ').trim() || null
+export function extractTitle(html: HtmlInput): string | null {
+  for (const node of walk(parsePage(html).root)) {
+    if ('tagName' in node && node.tagName === 'title') return normalizedText(node) || null
+  }
+  return null
 }
 
-/** The meta description, via name= (and itemprop=description fallback). */
-export function extractMetaDescription(html: string): string | null {
-  for (const tag of extractMetaTags(html)) {
-    if (tag.name?.toLowerCase() === 'description' && tag.content) return tag.content.trim()
-  }
-  for (const tag of extractMetaTags(html)) {
-    if (tag.itemprop?.toLowerCase() === 'description' && tag.content) return tag.content.trim()
+export function extractMetaDescription(html: HtmlInput, tags = extractMetaTags(html)): string | null {
+  for (const key of ['name', 'itemprop'] as const) {
+    const hit = tags.find(tag => tag[key]?.toLowerCase() === 'description' && tag.content?.trim())
+    if (hit) return hit.content!.trim()
   }
   return null
 }
@@ -144,46 +162,40 @@ export interface Heading {
 }
 
 /** h1–h3 outline in document order (the spine an LLM quotes). */
-export function extractHeadings(html: string, cap = 20): Heading[] {
+export function extractHeadings(html: HtmlInput, cap = 20): Heading[] {
   const out: Heading[] = []
-  for (const m of html.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1>/gi)) {
-    const text = stripHtmlToText(m[2] ?? '')
-    if (text) out.push({ level: Number(m[1]), text: text.slice(0, 200) })
+  for (const node of walk(parsePage(html).root, 'outline')) {
     if (out.length >= cap) break
+    if (!('tagName' in node) || !/^h[1-3]$/.test(node.tagName)) continue
+    const text = normalizedText(node)
+    if (text) out.push({ level: Number(node.tagName[1]), text: text.slice(0, 200) })
   }
   return out
 }
 
-/** Decode the entities that show up inside attribute values — a browser
- *  decodes them before requesting, so a checker that skips this fetches a
- *  URL nobody's browser ever asks for (and reports false breakage). The
- *  ampersand is decoded LAST: `&amp;lt;` must become the TEXT `&lt;` (one
- *  decode, what a browser sees), never `<` (a second decode it never does). */
-function decodeAttr(raw: string): string {
-  return raw
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#0?39;|&apos;/gi, "'")
-    .replace(/&amp;/gi, '&')
-}
-
-/** EVERY http(s) href on the page — internal AND outbound. Port of the
- *  crawl's hrefs(): mailto/tel/javascript/data/fragment links can't be
- *  followed by a crawler either, so they never enter the check. */
-export function extractHrefs(html: string, base: string): string[] {
+export function extractHrefs(html: HtmlInput, base: string): string[] {
+  const hrefs: string[] = []
+  let documentBase = base
+  let seenBase = false
+  for (const node of walk(parsePage(html).root)) {
+    if (!('tagName' in node) || !['a', 'area', 'base'].includes(node.tagName)) continue
+    const raw = node.attrs.find(a => a.name === 'href')?.value.trim()
+    if (raw === undefined) continue
+    if (node.tagName === 'base') {
+      if (!seenBase) {
+        seenBase = true
+        try { documentBase = new URL(raw, base).href } catch { /* use the document URL */ }
+      }
+    } else if (raw && !raw.startsWith('#')) hrefs.push(raw)
+  }
   const out: string[] = []
-  for (const m of html.matchAll(/<a\b[^>]*href=["']([^"']+)["']/gi)) {
-    const raw = decodeAttr((m[1] || '').trim())
-    if (!raw || /^(mailto:|tel:|javascript:|data:|#)/i.test(raw)) continue
+  for (const raw of hrefs) {
     try {
-      const u = new URL(raw, base)
-      if (!/^https?:$/.test(u.protocol)) continue
+      const u = new URL(raw, documentBase)
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue
       u.hash = ''
-      out.push(u.toString())
-    } catch {
-      /* unparseable href — not a link a crawler can follow either */
-    }
+      out.push(u.href)
+    } catch { /* ignore malformed links */ }
   }
   return out
 }

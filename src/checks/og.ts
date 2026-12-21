@@ -1,8 +1,5 @@
-/**
- * `krawlup og <url>` — the social-card lint: what X, Slack, WhatsApp and
- * iMessage will show when the link is pasted. Pure over the extracted
- * <meta> facts, so the standalone command and `check` share one verdict.
- */
+/** Offline estimates from tags present in the fetched document. */
+import { socialUrl, socialConflict } from '../lib/social-url.js'
 import type { Check, Section } from './verdict.js'
 import type { MetaTag } from './html.js'
 
@@ -10,32 +7,37 @@ export interface OgFacts {
   ogTitle: string | null
   ogDescription: string | null
   ogImage: string | null
-  ogUrl: string | null
   ogType: string | null
   ogSiteName: string | null
   twitterCard: string | null
+  twitterTitle: string | null
+  twitterDescription: string | null
+  twitterImage: string | null
+  invalidImage: boolean
+  invalidTwitterImage: boolean
+  destinations: string[]
   title: string | null
   description: string | null
 }
 
 export function collectOgFacts(meta: MetaTag[], title: string | null, description: string | null, pageUrl: string): OgFacts {
-  const byProperty = (key: string): string | null => {
-    const hit = meta.find((m) => (m.property ?? m.name ?? '').toLowerCase() === key && m.content?.trim())
-    return hit?.content?.trim() ?? null
-  }
-  const resolve = (raw: string | null): string | null => {
-    if (!raw) return null
-    try {
-      return new URL(raw, pageUrl).toString()
-    } catch {
-      return raw
-    }
-  }
+  const all = (key: string) => meta.filter(tag => [tag.property,tag.name].some(v => v?.trim().toLowerCase() === key))
+    .map(tag => tag.content?.trim() ?? '')
+  const byProperty = (key: string) => all(key).find(Boolean) ?? null
+  const image = byProperty('og:image') ?? byProperty('og:image:url')
+  const twitter = byProperty('twitter:image') ?? byProperty('twitter:image:src')
+  const ogImage = socialUrl(image, pageUrl)?.href ?? null
+  const twitterImage = socialUrl(twitter, pageUrl)?.href ?? null
   return {
     ogTitle: byProperty('og:title'),
     ogDescription: byProperty('og:description'),
-    ogImage: resolve(byProperty('og:image')),
-    ogUrl: byProperty('og:url'),
+    ogImage,
+    invalidImage: !!image && !ogImage,
+    twitterImage,
+    invalidTwitterImage: !!twitter && !twitterImage,
+    twitterTitle: byProperty('twitter:title'),
+    twitterDescription: byProperty('twitter:description'),
+    destinations: all('og:url'),
     ogType: byProperty('og:type'),
     ogSiteName: byProperty('og:site_name'),
     twitterCard: byProperty('twitter:card'),
@@ -44,20 +46,19 @@ export function collectOgFacts(meta: MetaTag[], title: string | null, descriptio
   }
 }
 
-export function judgeOg(f: OgFacts, pageUrl: string): Section {
+export function judgeOg(f: OgFacts, pageUrl: string, verifyImages = false): Section {
   const checks: Check[] = []
 
-  // og:image — the single highest-impact tag: without it X/Slack show a bare link.
   if (!f.ogImage) {
     checks.push({
       id: 'og-image',
       label: 'Image',
       status: 'fail',
-      detail: 'No og:image — shares render as a bare text link with no card.',
-      fix: '<meta property="og:image" content="https://…/card.png"> (1200×630 works everywhere)',
+      detail: f.invalidImage ? 'Invalid og:image. Use a public HTTP or HTTPS image URL.' : 'No og:image found. Open Graph previews may lack an image.',
+      fix: '<meta property="og:image" content="https://…/card.png">',
     })
   } else if (/^http:\/\//i.test(f.ogImage) && pageUrl.startsWith('https://')) {
-    checks.push({ id: 'og-image', label: 'Image', status: 'warn', detail: `og:image is http:// on an https page — X and iMessage block or warn on insecure images. Use: ${f.ogImage}` })
+    checks.push({ id: 'og-image', label: 'Image', status: 'warn', detail: 'The page uses HTTPS but og:image uses HTTP. Check for an HTTPS image URL.' })
   } else {
     checks.push({ id: 'og-image', label: 'Image', status: 'pass', detail: f.ogImage })
   }
@@ -68,7 +69,7 @@ export function judgeOg(f: OgFacts, pageUrl: string): Section {
       id: 'og-title',
       label: 'Title',
       status: 'fail',
-      detail: f.title ? `No og:title — platforms fall back to the <title> ("${f.title.slice(0, 60)}"), which is often a SEO-length string, not a share line.` : 'No og:title and no <title> — shares show the bare URL.',
+      detail: f.title ? `No og:title — some clients may use the <title> ("${f.title.slice(0, 60)}"), which is often a SEO-length string, not a share line.` : 'No og:title and no <title> — preview titles may be missing.',
       fix: '<meta property="og:title" content="…">',
     })
   } else {
@@ -82,7 +83,7 @@ export function judgeOg(f: OgFacts, pageUrl: string): Section {
       id: 'og-description',
       label: 'Description',
       status: 'warn',
-      detail: f.description ? `No og:description — platforms fall back to the meta description ("${f.description.slice(0, 60)}…").` : 'No og:description and no meta description — the card shows no body text.',
+      detail: f.description ? `No og:description — some clients may use the meta description ("${f.description.slice(0, 60)}…").` : 'No og:description and no meta description — preview text may be missing.',
       fix: '<meta property="og:description" content="…"> (50–160 chars)',
     })
   } else if (f.ogDescription.length > 200) {
@@ -97,37 +98,38 @@ export function judgeOg(f: OgFacts, pageUrl: string): Section {
       id: 'twitter-card',
       label: 'X card',
       status: 'warn',
-      detail: 'No twitter:card — X guesses the layout (usually a small square).',
+      detail: 'No twitter:card — the preview layout is unspecified.',
       fix: '<meta name="twitter:card" content="summary_large_image">',
     })
   } else {
     checks.push({ id: 'twitter-card', label: 'X card', status: 'pass', detail: f.twitterCard })
   }
 
-  // og:url host consistency
-  if (f.ogUrl) {
-    try {
-      const ogHost = new URL(f.ogUrl, pageUrl).host
-      const pageHost = new URL(pageUrl).host
-      if (ogHost !== pageHost) {
-        checks.push({ id: 'og-url', label: 'Canonical host', status: 'warn', detail: `og:url points at ${ogHost} but the page lives on ${pageHost} — some platforms attribute the share (and its likes) to the og:url host.` })
-      }
-    } catch {
-      /* unparseable og:url — leave alone */
-    }
+  if (f.invalidTwitterImage) {
+    checks.push({ id: 'twitter-image', label: 'X image', status: 'warn', detail: 'Invalid twitter:image. Check the public image URL.' })
+  }
+  if (socialConflict(f.destinations, pageUrl)) {
+    const destination = socialUrl(f.destinations[0], pageUrl)
+    const detail = f.destinations.length > 1 ? 'Multiple og:url declarations. Confirm which URL should receive shares.'
+      : !destination ? 'Invalid og:url. Supply the intended public page URL.'
+      : 'og:url points to ' + destination.origin + destination.pathname + '. Confirm that shares should point there.'
+    checks.push({ id: 'og-url', label: 'Share destination', status: 'warn', detail })
   }
 
-  const line = (label: string, value: string | null, fallback: string | null): string =>
-    `${label}: ${value ?? fallback ?? '(nothing)'}`
+  const preview = [
+    ['title', f.ogTitle ?? f.title, f.twitterTitle],
+    ['desc', f.ogDescription ?? f.description, f.twitterDescription],
+    ['image', f.ogImage, f.twitterImage],
+  ] as const
+  const overrides = preview.filter(([,base,x]) => x && x !== base)
   return {
     id: 'og',
     title: 'Social card (Open Graph)',
     checks,
     note: [
-      'When pasted into X/Slack, the card will read:',
-      `  ${line('title', f.ogTitle, f.title)}`,
-      `  ${line('desc', f.ogDescription, f.description)}`,
-      `  ${line('image', f.ogImage, null)}`,
+      verifyImages ? 'Estimated Open Graph preview' : 'Estimated Open Graph preview (image availability unchecked)',
+      ...preview.map(([label, value]) => '  ' + label + ': ' + (value ?? '(nothing)')),
+      ...(overrides.length ? ['X overrides', ...overrides.map(([label,,value]) => '  ' + label + ': ' + value)] : []),
     ].join('\n'),
   }
 }

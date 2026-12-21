@@ -90,7 +90,8 @@ describe('blocksEverything shapes', () => {
     expect(blocksEverything('/')).toBe(true)
     expect(blocksEverything('/*')).toBe(true)
     expect(blocksEverything('/*$')).toBe(true)
-    expect(blocksEverything('')).toBe(true)
+    expect(blocksEverything('')).toBe(false)
+    expect(blocksEverything('/$')).toBe(false)
     expect(blocksEverything('/private')).toBe(false)
     expect(blocksEverything('/blog/*')).toBe(false)
   })
@@ -140,4 +141,10 @@ describe('per-path matching (RFC 9309)', () => {
     expect(pathAllowedFor(records, 'gptbot', '/search?s=robot').allowed).toBe(false)
     expect(pathAllowedFor(records, 'gptbot', '/search').allowed).toBe(true)
   })
+})
+
+it.each(['Disallow:', 'Disallow: /$', 'Disallow: /\nAllow: /docs', 'Disallow: /\nUser-agent: GPTBot\nAllow: /'])('avoids false blanket blocks for %s', rules=>{
+  const text='User-agent: GPTBot\n'+rules
+  expect(parseRobotsForAi(text)?.blocked).toEqual([])
+  expect(pathAllowedFor(parseRobotsRecords(text)!.records,'GPTBot','/docs').allowed).toBe(true)
 })

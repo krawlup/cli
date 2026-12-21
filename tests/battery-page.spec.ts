@@ -157,13 +157,13 @@ describe('lintSchema', () => {
     expect(sec.checks[0]!.detail).toContain('microdata')
   })
 
-  it('a Product missing its image/offers fails naming exactly what is missing', () => {
+  it('a Product missing all snippet alternatives names the options', () => {
     const sec = lintSchema(
       `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'Product', name: 'Thing' })}</script>`,
     )
     expect(sec.checks).toHaveLength(1)
-    expect(sec.checks[0]!.status).toBe('fail')
-    expect(sec.checks[0]!.detail).toContain('image, offers')
+    expect(sec.checks[0]!.status).toBe('warn')
+    expect(sec.checks[0]!.detail).toContain('offers or review or aggregateRating')
   })
 
   it('a complete Organization + unknown type mixes pass and not-linted', () => {
@@ -252,4 +252,161 @@ describe('the extractable-text lens', () => {
     const sec = judgeText(textFacts(`<h1>One</h1><p>${'a '.repeat(200)}</p><h1>Two</h1>`))
     expect(status(sec, 'outline')).toBe('warn')
   })
+})
+
+describe('document evidence', () => {
+  it('ignores inert markup and decodes attribute values and titles once', () => {
+    const html = `<!-- <title>Comment</title> -->
+      <script>const demo = '<meta property="og:title" content="demo"><h1>demo</h1>'</script>
+      <title>A &amp; B</title><meta data-name="description" content="ignore">
+      <meta name=description content="2 > 1 &amp;lt;">
+      <template><h1>Placeholder</h1></template><h1>Real <span>heading</span></h1>`
+    expect(extractTitle(html)).toBe('A & B')
+    expect(extractMetaDescription(html)).toBe('2 > 1 &lt;')
+    expect(extractMetaTags(html)).toHaveLength(1)
+    expect(extractHeadings(html)).toEqual([{ level: 1, text: 'Real heading' }])
+    expect(stripHtmlToText(html)).toBe('A & B Real heading')
+  })
+
+  it('excludes hidden ancestors, icon titles and raw style text from the outline', () => {
+    const html = '<svg><title>Logo</title></svg><div hidden><h1>Hidden</h1></div><style>/* <h1>Test</h1> */</style><h2>R&#38;D</h2>'
+    expect(extractTitle(html)).toBeNull()
+    expect(extractHeadings(html)).toEqual([{ level: 2, text: 'R&D' }])
+    expect(stripHtmlToLines(html)).toBe('R&D')
+  })
+
+  it('accepts real JSON-LD scripts and ignores inert and lookalike attributes', () => {
+    const block = '<script type="application/ld+json">{"@context":"https://schema.org","@type":"Product"}</script>'
+    expect(extractJsonLdTypes('<!--' + block + '--><template>' + block + '</template>' + block.replace('type=', 'data-type='))).toEqual([])
+    expect(extractJsonLdTypes(block.replace('type=', 'TYPE = '))).toEqual(['Product'])
+    expect(extractJsonLdTypes(block.replace('schema.org','schema.org.example'))).toEqual([])
+  })
+
+  it('reports malformed blocks even next to valid data and checks all declarations', () => {
+    const html = `<script type="application/ld+json">{oops</script>
+      <script type="application/ld+json">{"@context":"https://schema.org","@graph":[
+        {"@type":"Person","name":"One"},{"@type":"Person","name":" "},{"@type":"constructor"}
+      ]}</script>`
+    const checks = lintSchema(html).checks
+    expect(checks).toContainEqual(expect.objectContaining({id:'jsonld-invalid', status:'fail'}))
+    expect(checks).toContainEqual(expect.objectContaining({id:'schema-person', status:'warn'}))
+    expect(checks).toContainEqual(expect.objectContaining({id:'schema-other', status:'unknown'}))
+  })
+})
+
+it('checks the full heading outline even when the preview is capped', () => {
+  const html = '<h1>First</h1>' + '<h2>Section</h2>'.repeat(25) + '<h1>Second</h1>'
+  expect(extractHeadings(html)).toHaveLength(20)
+  expect(status(judgeText(textFacts(html)), 'outline')).toBe('warn')
+})
+
+it('walks deep JSON-LD safely and respects a context reset inside a graph', () => {
+  const deep = '['.repeat(12000) + '{"@type":"Organization"}' + ']'.repeat(12000)
+  const html = '<script type="application/ld+json">{"@context":[{"@vocab":"https://schema.org/"}],"@graph":[' +
+    deep + ',{"@context":null,"@type":"Person"}]}</script>'
+  expect(extractJsonLdTypes(html)).toEqual(['Organization'])
+})
+
+it('does not recommend duplicate markup for microdata or unfamiliar JSON-LD', () => {
+  for (const html of [
+    '<div itemscope itemtype = "https://schema.org/Product"></div>',
+    '<script type="application/ld+json">{"@context":"https://example.com/","@type":"Example"}</script>',
+  ]) {
+    const check = lintSchema(html).checks[0]!
+    expect(check.status).toBe('unknown')
+    expect(check.fix).toBeUndefined()
+  }
+})
+
+describe('schema evidence and optional search features', () => {
+  function audit(...nodes: Record<string, unknown>[]) {
+    return lintSchema('<script type="application/ld+json">' +
+      JSON.stringify({ '@context': 'https://schema.org', '@graph': nodes }) + '</script>')
+  }
+
+  it('checks WebPage identity without requiring an optional url', () => {
+    expect(status(audit({ '@type': 'WebPage', name: 'Docs', url: 'https://example.com/docs' }), 'schema-webpage')).toBe('pass')
+    expect(status(audit({ '@type': 'WebPage', headline: 'Docs', '@id': 'https://example.com/docs#webpage' }), 'schema-webpage')).toBe('pass')
+    expect(status(audit({ '@type': 'WebPage', name: 'Docs', url: 'bad url' }), 'schema-webpage')).toBe('warn')
+    expect(status(audit({ '@type': 'WebPage', name: 'Docs' }), 'schema-webpage')).toBe('warn')
+  })
+
+  it.each(['Organization', 'Article', 'NewsArticle', 'BlogPosting'])('makes missing suggestions advisory for %s', type => {
+    expect(audit({ '@type': type, name: 'Docs' }).checks[0].status).toBe('warn')
+  })
+
+  it.each(['review', 'aggregateRating', 'offers'])('accepts a product snippet with %s', key => {
+    expect(status(audit({ '@type': 'Product', name: 'Thing', [key]: { '@id': '#details' } }), 'schema-product')).toBe('pass')
+  })
+
+  it('does not count empty properties as a product snippet', () => {
+    expect(status(audit({ '@type': 'Product', name: 'Thing', offers: [null, {}], review: ' ' }), 'schema-product')).toBe('warn')
+  })
+
+  it('checks software offers including zero prices and linked offers', () => {
+    const app = { '@type': 'SoftwareApplication', name: 'App', offers: [{price: 0}] }
+    const reviewed = { ...app, review: { '@id': '#review' } }
+    expect(status(audit(app), 'schema-softwareapplication')).toBe('warn')
+    expect(status(audit(reviewed), 'schema-softwareapplication')).toBe('pass')
+    expect(status(audit({ ...reviewed, offers: { '@id': '#paid' } },
+      { '@id': '#paid', '@type': 'Offer', price: '3.50' }), 'schema-softwareapplication')).toBe('pass')
+    expect(status(audit({ ...reviewed, offers: {price: 'free'} }), 'schema-softwareapplication')).toBe('warn')
+  })
+
+  it('identifies a single breadcrumb without reporting a syntax error', () => {
+    const list = { '@type': 'BreadcrumbList', itemListElement: [{ '@type': 'ListItem', position: 1, name: 'Home' }] }
+    expect(status(audit(list), 'schema-breadcrumblist')).toBe('warn')
+    list.itemListElement.push({ '@type': 'ListItem', position: 2, name: 'Docs' })
+    expect(status(audit(list), 'schema-breadcrumblist')).toBe('pass')
+  })
+})
+
+it('shares explicit heading visibility rules with generated page metadata', () => {
+  const html = '<h1 aria-hidden="true">Hidden</h1><dialog>Hidden</dialog>' +
+    '<details><summary>More</summary><h1>Expandable</h1></details><h1>Real<span style="display:none">Hidden</span></h1>'
+  expect(stripHtmlToText(html)).toBe('More Expandable Real')
+  expect(extractHeadings(html)).toEqual([{ level: 1, text: 'Real' }])
+})
+
+it.each(['https://[invalid', 'data:image/png,example', 'https://user:private@example.test/a', '#fragment'])('does not present invalid social URLs as usable (%#)', value => {
+  const page = 'https://example.test/docs'
+  const facts = collectOgFacts([{property:'og:image',content:value},{property:'og:url',content:value}], null, null, page)
+  const result = judgeOg(facts,page)
+  expect(status(result,'og-image')).toBe('fail')
+  expect(status(result,'og-url')).toBe('warn')
+  expect(JSON.stringify(result)).not.toContain(value)
+})
+
+it('reports same-host social URL drift and previews X overrides separately',()=>{
+  const page = 'https://example.test/docs'
+  const facts = collectOgFacts([
+    {property:'og:url',content:'https://example.test/pricing'},
+    {property:'og:title',content:'Docs'},
+    {name:'twitter:title',content:'Share docs'},
+    {name:'twitter:image',content:'/preview.jpg'},
+  ],null,null,page)
+  const result = judgeOg(facts,page)
+  expect(status(result,'og-url')).toBe('warn')
+  expect(result.note).toContain('Share docs')
+  expect(result.note).toContain('https://example.test/preview.jpg')
+  expect(result.note).not.toContain('will read')
+})
+
+it('accepts a matching relative destination and the alternate social image property', () => {
+  const url='https://example.test/docs'
+  const facts=collectOgFacts([{name:'og:url',content:'/docs'}, {property:'og:image:url',content:'/hero.png'}],null,null,url)
+  const section=judgeOg(facts,url)
+  expect(section.checks.some(c=>c.id==='og-url')).toBe(false)
+  expect(status(section,'og-image')).toBe('pass')
+  expect(section.note).toContain('https://example.test/hero.png')
+})
+
+it('shows only distinct X overrides',()=>{
+  const page='https://example.test/'
+  const tags=[{property:'og:title',content:'Shared title'}, {name:'twitter:title',content:'Shared title'}]
+  const preview=()=>judgeOg(collectOgFacts(tags,null,null,page),page).note!
+  expect(preview()).not.toContain('X overrides')
+  tags.push({name:'twitter:image',content:'/other.jpg'})
+  expect(preview()).toContain('X overrides')
+  expect(preview().match(/Shared title/g)).toHaveLength(1)
 })

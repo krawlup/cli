@@ -6,7 +6,7 @@
  * this reads the page the way krawlup's own scanner does.
  */
 import type { Check, Section } from './verdict.js'
-import { stripHtmlToText, extractHeadings, extractTitle } from './html.js'
+import { parsePage, type HtmlInput, stripHtmlToText, extractHeadings, extractTitle } from './html.js'
 
 export interface TextFacts {
   title: string | null
@@ -17,14 +17,15 @@ export interface TextFacts {
   excerpt: string
 }
 
-export function textFacts(html: string): TextFacts {
+export function textFacts(input: HtmlInput): TextFacts {
+  const html = parsePage(input)
   const text = stripHtmlToText(html)
   return {
     title: extractTitle(html),
     wordCount: text ? text.split(/\s+/).length : 0,
     charCount: text.length,
     htmlCharCount: html.length,
-    headings: extractHeadings(html),
+    headings: extractHeadings(html, Infinity),
     excerpt: text.slice(0, 1200),
   }
 }

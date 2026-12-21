@@ -109,20 +109,21 @@ function normalizeBulkRow(o: unknown): UtmRow {
   }
 }
 
-export async function runUtmCommand(rawArgs: string[], wantsJson: boolean): Promise<{ exit: 0 | 2 }> {
+export async function runUtmCommand(rawArgs: string[], wantsJson: boolean, output: { log(text: string): void; error(text: string): void } = console): Promise<{ exit: 0 | 2 }> {
   let flags: ParsedUtmFlags
   try {
     flags = parseFlags(rawArgs)
   } catch (e) {
     if (e instanceof UtmUsageError) {
-      console.error(e.message)
+      if (wantsJson) output.log(JSON.stringify({error:true,message:e.message}))
+      else output.error(e.message)
       return { exit: 2 }
     }
     throw e
   }
 
   if (flags.help) {
-    console.log(utmUsage())
+    output.log(utmUsage())
     return { exit: 0 }
   }
 
@@ -135,14 +136,14 @@ export async function runUtmCommand(rawArgs: string[], wantsJson: boolean): Prom
       rows = parseBulkJson(text)
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
-      if (wantsJson) console.log(JSON.stringify({ error: true, message: msg }, null, 2))
-      else console.error(msg)
+      if (wantsJson) output.log(JSON.stringify({ error: true, message: msg }, null, 2))
+      else output.error(msg)
       return { exit: 2 }
     }
     const results = resolveUtmRows(rows.map((r) => ({ ...r, lowercase: lc })))
 
     if (wantsJson) {
-      console.log(JSON.stringify(results.map(serializeResult), null, 2))
+      output.log(JSON.stringify(results.map(serializeResult), null, 2))
       return { exit: 0 }
     }
 
@@ -157,9 +158,9 @@ export async function runUtmCommand(rawArgs: string[], wantsJson: boolean): Prom
     for (const r of results) {
       i += 1
       if (r.ok) {
-        console.log(`${bold(`[${i}]`, outOn)} ${r.url}`)
+        output.log(`${bold(`[${i}]`, outOn)} ${r.url}`)
       } else {
-        console.log(`${bold(`[${i}]`, outOn)} ${dim(`✗ ${r.error}`, dimOn)}`)
+        output.log(`${bold(`[${i}]`, outOn)} ${dim(`✗ ${r.error}`, dimOn)}`)
       }
     }
     return { exit: 0 }
@@ -178,9 +179,9 @@ export async function runUtmCommand(rawArgs: string[], wantsJson: boolean): Prom
   if (!flags.url || !flags.source || !flags.medium || !flags.campaign) {
     const msg = 'usage: krawlup utm --url <dest> --source <utm_source> --medium <utm_medium> --campaign <utm_campaign> [--term …] [--content …]\n       krawlup utm --bulk < rows.json   (see krawlup utm --help)'
     if (wantsJson) {
-      console.log(JSON.stringify({ ok: false, error: msg }, null, 2))
+      output.log(JSON.stringify({ ok: false, error: true, message: msg }, null, 2))
     } else {
-      console.error(msg)
+      output.error(msg)
     }
     return { exit: 2 }
   }
@@ -188,17 +189,17 @@ export async function runUtmCommand(rawArgs: string[], wantsJson: boolean): Prom
   const result = buildUtmUrl(row)
 
   if (wantsJson) {
-    console.log(JSON.stringify(serializeResult(result), null, 2))
+    output.log(JSON.stringify(result.ok ? serializeResult(result) : {ok:false,error:true,message:result.error}, null, 2))
     return { exit: result.ok ? 0 : 2 }
   }
 
   if (result.ok) {
-    console.log(result.url)
+    output.log(result.url)
     const hints = [utmHint(flags.source), utmHint(flags.medium), utmHint(flags.campaign)].filter((h): h is string => !!h)
     const dimOn = colorEnabled()
-    for (const h of hints) console.error(dim(`hint: ${h}`, dimOn))
+    for (const h of hints) output.error(dim(`hint: ${h}`, dimOn))
   } else {
-    console.error(result.error)
+    output.error(result.error)
   }
   return { exit: result.ok ? 0 : 2 }
 }

@@ -7,7 +7,7 @@
  * precedence over `*`, and "blocks the site" = a disallow rule that covers
  * every path with no covering allow rule.
  */
-import { localFetch } from './net.js'
+import { isChallenge, localFetch } from './net.js'
 
 /** AI crawlers a product site should not block. Kept identical to the server's list. */
 export const AI_CRAWLERS = [
@@ -50,8 +50,7 @@ export const AI_CRAWLERS = [
 /** Whether a rule blocks EVERYTHING for a crawler — the only case that
  *  means an AI assistant cannot read the site at all. */
 export function blocksEverything(pattern: string): boolean {
-  const residue = pattern.replace(/[*$]/g, '').trim()
-  return residue === '' || residue === '/'
+  return /^(?:\/|\/?\*+\$?)$/.test(pattern)
 }
 
 /** A WAF challenge served at /robots.txt is not a robots file. */
@@ -119,13 +118,19 @@ function groupsFor(records: RobotsRecord[], agent: string): RobotsRecord[] {
 
 /** Whether ANY of `agents` (with the `*` fallback) is whole-site disallowed. */
 export function agentBlockedByRobots(records: RobotsRecord[], agents: string[]): boolean {
-  return agents.some((bot) =>
-    groupsFor(records, bot).some(
-      (r) =>
-        r.rules.some((rule) => !rule.allow && blocksEverything(rule.pattern)) &&
-        !r.rules.some((rule) => rule.allow && blocksEverything(rule.pattern)),
-    ),
-  )
+  return agents.some((bot) => {
+    const applicable = groupsFor(records, bot.toLowerCase())
+    // Repeated groups for the same agent form one set of rules.
+    let deny = 0
+    let allow = 0
+    for (const group of applicable) for (const rule of group.rules) {
+      if (!rule.pattern) continue
+      if (rule.allow) allow = Math.max(allow, rule.pattern.length)
+      else if (blocksEverything(rule.pattern)) deny = Math.max(deny, rule.pattern.length)
+    }
+    // A more specific allow exception prevents a blanket-block claim.
+    return deny > allow
+  })
 }
 
 /**
@@ -181,7 +186,7 @@ export function pathAllowedFor(records: RobotsRecord[], agent: string, path: str
   for (const g of groups) {
     for (const rule of g.rules) {
       if (!rule.pattern || !ruleMatchesPath(rule.pattern, path)) continue
-      if (!best || rule.pattern.length > best.pattern.length) best = rule
+      if (!best || rule.pattern.length > best.pattern.length || (rule.allow && rule.pattern.length === best.pattern.length)) best = rule
     }
   }
   if (!best) return { allowed: true, groupFound: true }
@@ -201,21 +206,21 @@ export function anyAgentAllowed(records: RobotsRecord[], agents: string[], path:
   })
 }
 
-/** Fetch /robots.txt as text, following redirects. Returns null ONLY for a
- *  non-2xx answer (no robots file — allow-all by design); network errors
+/** Fetch /robots.txt as text, following redirects. Returns null only for
+ *  a missing file (404 or 410). Incomplete responses and network errors
  *  propagate so callers can distinguish "absent" from "unreadable".
  *  Capped at the AEO asset cap: robots.txt is measured in kilobytes; the
  *  cap only stops an HTML catch-all from being read into memory whole. */
 export async function fetchRobotsText(
   origin: string,
-  fetcher: (url: string) => Promise<{ status: number; body: string }> = defaultFetcher,
+  fetcher: (url: string) => Promise<{ status: number; body: string; truncated?: boolean; headers?: Record<string, string> }> = defaultFetcher,
 ): Promise<string | null> {
   const res = await fetcher(new URL('/robots.txt', origin).toString())
-  if (res.status < 200 || res.status >= 300) return null
+  if (isChallenge(res)) throw new Error("Bot challenge instead of robots.txt")
+  if (res.status === 404 || res.status === 410) return null
+  if (res.status !== 200) throw new Error('HTTP ' + res.status)
+  if (res.truncated) throw new Error('Incomplete robots.txt response')
   return res.body
 }
 
-const defaultFetcher = async (url: string): Promise<{ status: number; body: string }> => {
-  const res = await localFetch(url, { capBytes: 200_000, timeoutMs: 10_000 })
-  return { status: res.status, body: res.body }
-}
+const defaultFetcher = (url: string) => localFetch(url, { capBytes: 200_000, timeoutMs: 10_000 })

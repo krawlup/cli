@@ -1,29 +1,28 @@
 /**
  * The local battery: `krawlup check/robots/mail/ssl/headers/text/schema/
  * links/og/diff` — everything here runs on the user's machine against the
- * target they named, with Node builtins only. No API calls, no keys, no
+ * target they named, using native fetch and parse5. No API calls, no keys, no
  * quota; the value contract with agents is `--json` + stable exit codes
  * (0 = clean, 1 = findings, 2 = usage).
  */
 import { Resolver } from 'node:dns/promises'
-import { normalizeDomainArg } from '../lib/domain.js'
-import { localFetch, GPTBOT_UA, type FetchPageResult } from '../checks/net.js'
+import { normalizeDomainArg, websiteHost } from '../lib/domain.js'
+import { documentProblem, mediaType, localFetch, GPTBOT_UA, type FetchPageResult } from '../checks/net.js'
 import {
   fetchRobotsText,
   parseRobotsForAi,
   parseRobotsRecords,
   pathAllowedFor,
-  type RobotsRecord,
 } from '../checks/robots.js'
 import { judgeMail, probeMail, type MailDns } from '../checks/mail.js'
 import { judgeTls, probeTls, type TlsProber } from '../checks/ssl.js'
 import { auditHeaders } from '../checks/headers.js'
-import { extractMetaTags, extractMetaDescription, extractTitle } from '../checks/html.js'
+import { parsePage, extractMetaTags, extractMetaDescription, extractTitle } from '../checks/html.js'
 import { lintSchema } from '../checks/schema.js'
 import { collectOgFacts, judgeOg } from '../checks/og.js'
 import { textFacts, judgeText } from '../checks/text.js'
-import { checkPageLinks, judgeLinks } from '../checks/links.js'
-import { diffSnapshots, judgeDiff, loadSnapshot, makeSnapshot, saveSnapshot, defaultSnapshotDir } from '../checks/diff.js'
+import { checkPageLinks, judgeLinks, linkProbe } from '../checks/links.js'
+import { diffSnapshots, judgeDiff, exchangeSnapshot, makeSnapshot, defaultSnapshotDir } from '../checks/diff.js'
 import { exitFor, MARKS, STATUS_COLOR, summarize, type Check, type Section } from '../checks/verdict.js'
 import { bold, colorEnabled, cyan, dim, green, gray, red, yellow } from '../lib/ansi.js'
 
@@ -40,6 +39,7 @@ export interface LocalResult {
 
 /** IO seams so every command is testable offline. */
 export interface LocalIo {
+  fetchImage?: typeof fetch
   fetchPage?: (url: string, opts?: { ua?: string }) => Promise<FetchPageResult>
   probeTls?: TlsProber
   dns?: MailDns
@@ -113,7 +113,7 @@ function parseArgs(args: string[], allowed: Record<string, 'boolean' | 'value'>,
     }
     const eq = a.indexOf('=')
     const name = eq === -1 ? a.slice(2) : a.slice(2, eq)
-    if (!(name in allowed)) throw new UsageError(usage)
+    if (!Object.hasOwn(allowed,name) || flags.has(name)) throw new UsageError(usage)
     if (allowed[name] === 'boolean') {
       if (eq !== -1) throw new UsageError(usage)
       flags.set(name, true)
@@ -123,6 +123,7 @@ function parseArgs(args: string[], allowed: Record<string, 'boolean' | 'value'>,
       flags.set(name, value)
     }
   }
+  if (positional.length > 1) throw new UsageError(usage)
   return { target: positional[0] ?? null, flags }
 }
 
@@ -139,30 +140,33 @@ function fetchFailureSection(id: string, title: string, what: string, e: unknown
 /** The AI-crawler-access verdict for a domain's robots.txt. Unreachable,
  *  absent, and unparseable files are three different verdicts — never one
  *  green "everything allowed". */
-async function aiAccessSection(domain: string, io: LocalIo): Promise<Section> {
-  const origin = `https://${domain}/`
-  const checks: Check[] = []
-  let robotsText: string | null
+async function aiAccessSection(domain: string, io: LocalIo, agent?: string | null, path = '/', origin = 'https://' + domain): Promise<Section> {
+  const section: Section = { id: 'ai-access', title: agent ? 'Crawler access' : 'AI crawler access', checks: [] }
+  const { checks } = section
+  function verdict(status: Check['status'], detail: string) {
+    checks.push({ id: agent ? 'agent' : 'robots', label: agent ? '@' + agent : 'robots.txt', status, detail })
+    return section
+  }
+  let text: string | null
   try {
-    // fetchRobotsText returns null ONLY for a non-2xx answer (no file);
-    // network errors propagate and land in the catch below.
-    robotsText = await fetchRobotsText(origin, io.fetchPage ? async (u) => io.fetchPage!(u) : undefined)
+    text = await fetchRobotsText(origin, io.fetchPage)
   } catch (e) {
-    checks.push({ id: 'robots', label: 'robots.txt', status: 'unknown', detail: `Could not read https://${domain}/robots.txt: ${e instanceof Error ? e.message : 'network error'}` })
-    return { id: 'ai-access', title: 'AI crawler access', checks }
+    return verdict('unknown', 'Could not read ' + origin + '/robots.txt: ' + (e instanceof Error ? e.message : 'network error'))
   }
+  if (text === null) return verdict('pass', agent
+    ? 'MAY fetch ' + path + ' (no robots.txt found).'
+    : 'No robots.txt found. No crawler restrictions are declared there.')
 
-  if (robotsText == null) {
-    checks.push({ id: 'robots', label: 'robots.txt', status: 'pass', detail: 'No robots.txt — every crawler is allowed by default. Nothing is blocked, and nothing declares itself either.' })
-    return { id: 'ai-access', title: 'AI crawler access', checks }
+  if (agent) {
+    const records = parseRobotsRecords(text)
+    if (!records || (!records.records.length && !records.sitemapDeclared))
+      return verdict('unknown', 'Could not establish crawler access from this response.')
+    const v = pathAllowedFor(records.records, agent, path)
+    if (v.allowed === false) return verdict('fail', 'DISALLOWED from ' + path + ' by "Disallow: ' + v.matched?.pattern + '".')
+    return verdict('pass', 'MAY fetch ' + path + (v.matched ? ' (allowed by "Allow: ' + v.matched.pattern + '").' : ' (no matching Disallow rule).'))
   }
-
-  const parsed = parseRobotsForAi(robotsText)
-  if (!parsed) {
-    checks.push({ id: 'robots', label: 'robots.txt', status: 'warn', detail: 'The response is not a robots file (HTML/challenge/empty) — crawlers cannot read your directives at all.' })
-    return { id: 'ai-access', title: 'AI crawler access', checks }
-  }
-
+  const parsed = parseRobotsForAi(text)
+  if (!parsed) return verdict('warn', 'The response was empty or contained an HTML page. Check the served robots.txt.')
   if (parsed.blocked.length === 0) {
     checks.push({ id: 'ai-blocked', label: 'AI crawlers', status: 'pass', detail: `0 of ${parsed.total} known AI crawlers are whole-site blocked.` })
   } else {
@@ -170,42 +174,12 @@ async function aiAccessSection(domain: string, io: LocalIo): Promise<Section> {
       id: 'ai-blocked',
       label: 'AI crawlers',
       status: 'fail',
-      detail: `${parsed.blocked.length} of ${parsed.total} AI crawlers are whole-site BLOCKED: ${parsed.blocked.join(', ')}. Answer engines cannot read or cite the site.`,
-      fix: 'In robots.txt, remove the whole-site "Disallow: /" groups for these agents (or set explicit "Allow: /").',
+      detail: `${parsed.blocked.length} of ${parsed.total} AI crawlers are whole-site BLOCKED: ${parsed.blocked.join(', ')}. Review these rules against your intended crawler policy.`,
+      fix: 'If access is intended, review the affected user-agent groups and allow the public paths they need.',
     })
   }
   checks.push({ id: 'sitemap', label: 'Sitemap', status: parsed.sitemapDeclared ? 'pass' : 'warn', detail: parsed.sitemapDeclared ? 'A Sitemap: line is declared.' : 'No Sitemap: line in robots.txt — discovery relies on links alone.', fix: parsed.sitemapDeclared ? undefined : `Add: Sitemap: https://${domain}/sitemap.xml` })
-  return { id: 'ai-access', title: 'AI crawler access', checks }
-}
-
-/** The `robots` standalone: matrix + optional per-agent/per-path verdict. */
-async function robotsSection(domain: string, io: LocalIo, agent: string | null, path: string | null): Promise<Section> {
-  const sec = await aiAccessSection(domain, io)
-  if (!agent) return sec
-
-  const target = path ?? '/'
-  let parsed: ReturnType<typeof parseRobotsRecords> = null
-  try {
-    const text = await fetchRobotsText(`https://${domain}/`, io.fetchPage ? async (u) => io.fetchPage!(u) : undefined)
-    parsed = text != null ? parseRobotsRecords(text) : null
-  } catch {
-    parsed = null
-  }
-  if (!parsed) {
-    sec.checks.push({ id: 'agent', label: `@${agent}`, status: 'unknown', detail: 'No parseable robots.txt — cannot verdict a specific agent.' })
-    return sec
-  }
-
-  const records: RobotsRecord[] = parsed.records
-  const v = pathAllowedFor(records, agent, target)
-  if (!v.groupFound) {
-    sec.checks.push({ id: 'agent', label: `@${agent}`, status: 'pass', detail: `No group for "${agent}" and no wildcard group — nothing restricts it; every path is allowed.` })
-  } else if (v.allowed === false) {
-    sec.checks.push({ id: 'agent', label: `@${agent}`, status: 'fail', detail: `DISALLOWED from ${target} by the "${v.matched ? `${v.matched.allow ? 'Allow' : 'Disallow'}: ${v.matched.pattern}` : 'applicable group'}" rule.` })
-  } else {
-    sec.checks.push({ id: 'agent', label: `@${agent}`, status: 'pass', detail: `MAY fetch ${target}${v.matched ? ` (allowed by "Allow: ${v.matched.pattern}")` : ' (no matching Disallow rule)'}.` })
-  }
-  return sec
+  return section
 }
 
 async function mailSection(domain: string, io: LocalIo): Promise<Section> {
@@ -224,8 +198,13 @@ export interface PageParts {
   headers?: boolean
   schema?: boolean
   og?: boolean
+  verifyImages?: boolean
   text?: boolean
   links?: boolean
+}
+
+function isTextDocument(page: FetchPageResult): boolean {
+  return ['text/plain', 'text/markdown'].includes(mediaType(page))
 }
 
 async function pageSections(url: string, io: LocalIo, parts: PageParts, ua?: string): Promise<Section[]> {
@@ -237,23 +216,42 @@ async function pageSections(url: string, io: LocalIo, parts: PageParts, ua?: str
   }
 
   const sections: Section[] = []
-  if (parts.headers) sections.push(auditHeaders(page.headers, { status: page.status }))
-
-  const wantsDocument = parts.schema || parts.og || parts.text
-  if (wantsDocument) {
-    const meta = extractMetaTags(page.body)
-    const title = extractTitle(page.body)
-    const description = extractMetaDescription(page.body)
-    if (parts.schema) sections.push(lintSchema(page.body))
-    if (parts.og) sections.push(judgeOg(collectOgFacts(meta, title, description, page.url), page.url))
-    if (parts.text) sections.push(judgeText(textFacts(page.body)))
+  const textOnly = !!parts.text && !parts.schema && !parts.og && !parts.links
+  const problem = documentProblem(page, textOnly)
+  if (parts.headers && page.status === 200 && !problem?.challenge) {
+    sections.push(auditHeaders(page.headers, { status: page.status }))
+    if (!(parts.text || parts.links || parts.schema || parts.og)) return sections
+  }
+  if (problem) {
+    const failed = page.status >= 400 && ![401, 403, 429].includes(page.status) && !problem.challenge
+    return [...sections, { id: 'page', title: 'Page', checks: [{
+      id: 'response', label: 'Page response', status: failed ? 'fail' : 'unknown',
+      detail: problem.reason + '. Skipped document checks for ' + page.url,
+    }] }]
   }
 
+  const doc = isTextDocument(page) ? page.body : parsePage(page.body)
+  if (parts.schema) sections.push(lintSchema(doc))
+  if (parts.og) {
+    const tags = extractMetaTags(doc)
+    const facts = collectOgFacts(tags, extractTitle(doc), extractMetaDescription(doc, tags), page.url)
+    const section = judgeOg(facts, page.url, parts.verifyImages)
+    if (parts.verifyImages) {
+      const { verifySocialImages } = await import('../checks/social-image.js')
+      section.checks.push(...await verifySocialImages(facts, page.url, io.fetchImage ?? fetch))
+    }
+    sections.push(section)
+  }
+  if (parts.text) {
+    if (isTextDocument(page)) {
+      const words = page.body.trim().split(/\s+/).length
+      sections.push({ id: 'text', title: 'Plain text', checks: [
+        { id: 'extractable', label: 'Readable text', status: 'pass', detail: words + ' words' },
+      ], note: page.body.slice(0, 1200) })
+    } else sections.push(judgeText(textFacts(doc)))
+  }
   if (parts.links) {
-    const links = await checkPageLinks(page.body, page.url, async (u) => {
-      const r = await localFetch(u, { capBytes: 64_000, timeoutMs: 10_000 })
-      return { status: r.status, hops: r.redirectChain.length, finalUrl: r.url }
-    })
+    const links = await checkPageLinks(doc, page.url, linkProbe(io.fetchPage))
     sections.push(judgeLinks(links, page.url))
   }
   return sections
@@ -292,13 +290,20 @@ export async function runLocalCommand(cmd: string, args: string[], io: LocalIo =
       return runCheck(domain, io)
     }
     case 'robots': {
-      const usage = 'usage: krawlup robots <domain> [--agent GPTBot] [--path /blog/x]'
+      const usage = 'usage: krawlup robots <domain-or-url> [--agent GPTBot [--path /blog/x]]'
       const { target, flags } = parseArgs(args, { agent: 'value', path: 'value' }, usage)
-      const domain = requireDomain(target, usage)
-      const agent = typeof flags.get('agent') === 'string' ? (flags.get('agent') as string) : null
-      const path = typeof flags.get('path') === 'string' ? (flags.get('path') as string) : null
-      const sections = [await robotsSection(domain, io, agent, path)]
-      return finish('robots', `robots — ${domain}`, { domain, agent, path }, sections, Date.now() - started)
+      const domain = target && websiteHost(target)
+      if (!domain || !target) throw new UsageError(usage)
+      const url = new URL(requireUrl(target, usage))
+      const agent = flags.get('agent') as string | undefined
+      const explicit = flags.get('path') as string | undefined
+      if (agent && !/^(?:\*|[a-zA-Z0-9_-]+)$/.test(agent)) throw new UsageError(usage)
+      const route = url.pathname + url.search
+      if (explicit && (!agent || !/^\/(?!\/)/.test(explicit) || /[\s\\#\p{Cc}]/u.test(explicit) ||
+          (route !== '/' && route !== explicit))) throw new UsageError(usage)
+      const path = explicit ?? route
+      const sections = [await aiAccessSection(domain, io, agent, path, url.origin)]
+      return finish('robots', 'robots — ' + domain, { domain, agent:agent ?? null, path:agent ? path : null, origin:url.origin }, sections, Date.now() - started)
     }
     case 'mail': {
       const usage = 'usage: krawlup mail <domain>   (e.g. krawlup mail example.com)'
@@ -345,10 +350,10 @@ export async function runLocalCommand(cmd: string, args: string[], io: LocalIo =
       return finish('links', `links — ${url}`, { url }, sections, Date.now() - started)
     }
     case 'og': {
-      const usage = 'usage: krawlup og <url>   (e.g. krawlup og example.com/blog/post)'
-      const { target } = parseArgs(args, {}, usage)
+      const usage = 'usage: krawlup og <url> [--verify-images]   (e.g. krawlup og example.com/blog/post)'
+      const { target, flags } = parseArgs(args, { 'verify-images': 'boolean' }, usage)
       const url = requireUrl(target, usage)
-      const sections = await pageSections(url, io, { og: true })
+      const sections = await pageSections(url, io, { og: true, verifyImages: flags.has('verify-images') })
       return finish('og', `og — ${url}`, { url }, sections, Date.now() - started)
     }
     case 'diff': {
@@ -357,35 +362,37 @@ export async function runLocalCommand(cmd: string, args: string[], io: LocalIo =
       const url = requireUrl(target, usage)
       const dir = io.snapshotDir ?? defaultSnapshotDir()
 
-      if (flags.get('reset') === true) {
-        try {
-          const page = await fetchPage(url, io)
-          const snap = makeSnapshot(url, page.body)
-          await saveSnapshot(dir, snap)
-          return finish('diff', `diff — ${url}`, { url, reset: true, savedAt: snap.savedAt }, [{ id: 'diff', title: 'Content drift', checks: [{ id: 'snapshot', label: 'Baseline', status: 'pass', detail: 'Baseline re-stored — the next run compares against this snapshot.' }] }], Date.now() - started)
-        } catch (e) {
-          return finish('diff', `diff — ${url}`, { url, reset: true }, [fetchFailureSection('diff', 'Content drift', url, e)], Date.now() - started)
-        }
-      }
-
-      let section: Section
-      const meta: Record<string, unknown> = { url }
+      const reset = flags.get('reset') === true
+      const meta: Record<string, unknown> = reset ? { url, reset } : { url }
+      let next
       try {
         const page = await fetchPage(url, io)
-        const next = makeSnapshot(url, page.body)
-        const prev = await loadSnapshot(dir, url)
-        await saveSnapshot(dir, next)
-        if (!prev) {
-          section = judgeDiff(diffSnapshots(next, next), null)
-          meta.savedAt = next.savedAt
-          meta.baseline = true
-        } else {
-          const d = diffSnapshots(prev, next)
-          section = judgeDiff(d, prev.savedAt)
-          Object.assign(meta, { changed: d.changed, added: d.added, removed: d.removed, titleChanged: d.titleChanged, wordDelta: d.wordDelta, prevSavedAt: prev.savedAt, savedAt: next.savedAt })
-        }
+        const problem = documentProblem(page, true)
+        if (problem) throw new Error(problem.reason + '. Baseline was not updated.')
+        next = makeSnapshot(url, page.body, isTextDocument(page))
       } catch (e) {
-        section = fetchFailureSection('diff', 'Content drift', url, e)
+        return finish('diff', 'diff — ' + url, meta, [fetchFailureSection('diff','Content drift',url,e)], Date.now() - started)
+      }
+      let prev
+      try {
+        prev = await exchangeSnapshot(dir, next, reset)
+      } catch (e) {
+        const detail = e instanceof Error ? e.message : 'Could not update the saved baseline.'
+        return finish('diff','diff — '+url,meta,[{id:'diff',title:'Content drift',checks:[
+          {id:'snapshot',label:'Baseline',status:'fail',detail},
+        ]}],Date.now()-started)
+      }
+      meta.savedAt = next.savedAt
+      let section: Section
+      if (!prev) {
+        meta.baseline = true
+        section = judgeDiff(diffSnapshots(next, next), null)
+        if (reset) section.checks[0].detail = 'Baseline replaced. The next run compares against this snapshot.'
+      } else {
+        const d = diffSnapshots(prev, next)
+        section = judgeDiff(d, prev.savedAt)
+        Object.assign(meta, { changed: d.changed || d.titleChanged, hashOnly: d.hashOnly, added: d.added, removed: d.removed,
+          titleChanged: d.titleChanged, wordDelta: d.wordDelta, prevSavedAt: prev.savedAt })
       }
       return finish('diff', `diff — ${url}`, meta, [section], Date.now() - started)
     }
@@ -472,9 +479,10 @@ export const LOCAL_COMMAND_HELP: Record<string, string> = {
   AI-crawler access (robots.txt), structured data, the social card, depth-1
   links and extractable text. --md for a shareable markdown report.
   Exit 1 = at least one concrete finding.`,
-  robots: `krawlup robots <domain> [--agent GPTBot] [--path /blog/x]
+  robots: `krawlup robots <domain-or-url> [--agent GPTBot [--path /blog/x]]
   Which AI crawlers the site allows. Without flags: the whole-site matrix.
-  With --agent: that agent's verdict; add --path for one URL.
+  With --agent, check only that crawler on the URL path (default /).
+  Exit 1 means denied. For CI, require status pass in --json to exclude unknown results.
   Answers "may GPTBot read this?" before an agent crawls.`,
   mail: `krawlup mail <domain>
   SPF / DKIM / DMARC / MX records with the plain-English fix for each gap.
@@ -488,16 +496,17 @@ export const LOCAL_COMMAND_HELP: Record<string, string> = {
   What an LLM sees: the page stripped to extractable text, word count and
   heading outline. --as-bot fetches with the GPTBot user-agent.`,
   schema: `krawlup schema <url>
-  JSON-LD structured-data lint: types present + required properties per
+  JSON-LD syntax, field checks and search preview suggestions by
   type (Organization, Product, Article, FAQPage, LocalBusiness, …).`,
   links: `krawlup links <url>
-  Depth-1 broken-link check: statuses, redirect chains, mixed content.`,
-  og: `krawlup og <url>
-  Social-card lint: og:image/title/description, twitter:card — plus the
-  exact text X/Slack will show when the link is pasted.`,
+  Depth-1 broken-link check: statuses, redirect chains, HTTP navigation.`,
+  og: `krawlup og <url> [--verify-images]
+  Estimate Open Graph and X previews from page tags.
+  --verify-images checks same-origin PNG, JPEG, WebP and GIF artwork
+  (5 MiB per file, first frame only). External images stay unverified.`,
   diff: `krawlup diff <url> [--reset]
-  Snapshot a page's text; every later run reports exactly what changed
-  (added/removed lines, title, word count). Snapshots live in
+  Compare page text, title and word count. Large changes may show
+  only a summary. Snapshots live in
   ~/.krawlup/snapshots/. Exit 1 when the page drifted.`,
 }
 
