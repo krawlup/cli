@@ -1,7 +1,7 @@
 {
   "name": "@krawlup/cli",
   "version": "1.5.0",
-  "description": "Official CLI for krawlup — manage products, insights and analytics from the terminal, with a free no-account site battery.",
+  "description": "Turn krawlup website findings into reviewed, locally verified fixes. Manage products, insights and analytics from the terminal.",
   "license": "MIT",
   "author": "Nowshad Hossain Rahat",
   "repository": {
@@ -15,7 +15,7 @@
   },
   "type": "module",
   "engines": {
-    "node": ">=18",
+    "node": ">=22",
     "bun": ">=1.2"
   },
   "bin": {
@@ -23,29 +23,43 @@
   },
   "files": [
     "dist",
+    "assets/wordmark.svg",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "bun scripts/build.ts",
+    "compare:fixes": "bun scripts/compare-fixes.ts",
+    "benchmark:fixes": "bun scripts/benchmark-fixes.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "prepublishOnly": "bun run typecheck && bun run test && bun run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.31.0",
-    "ignore": "^5.3.2",
-    "ink": "^6.5.0",
-    "proper-lockfile": "^4.1.2",
-    "react": "^19.2.0"
+    "sharp": "0.35.4"
   },
   "devDependencies": {
+    "@babel/parser": "^7",
+    "@modelcontextprotocol/sdk": "^1.31.0",
     "@types/node": "^24",
     "@types/react": "^19",
+    "@vue/compiler-dom": "^3.5.48",
+    "diff": "8",
+    "entities": "^7",
+    "eventsource-parser": "^3.1.1",
+    "ignore": "^5.3.2",
+    "ink": "^6.5.0",
+    "js-tokens": "9.0.1",
+    "marked": "^17",
+    "parse5": "^8.1.1",
+    "proper-lockfile": "^4.1.2",
+    "react": "^19.2.0",
     "react-devtools-core": ">=6.1.2",
+    "string-width": "^8.3.0",
     "typescript": "^5.9",
-    "vitest": "^3"
+    "vitest": "^3",
+    "wrap-ansi": "^9.0.2"
   },
   "keywords": [
     "krawlup",

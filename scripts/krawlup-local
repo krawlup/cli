@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run the local bundle without changing directories or installing a global package.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+if [ ! -f "$root/dist/entry.js" ]; then
+  echo "Build @krawlup/cli first with bun run build in $root" >&2
+  exit 1
+fi
+exec node "$root/dist/entry.js" "$@"

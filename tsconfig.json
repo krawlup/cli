@@ -21,6 +21,8 @@
   "include": [
     "src/**/*.ts",
     "src/**/*.tsx",
-    "tests/**/*.ts"
+    "tests/**/*.ts",
+    "scripts/benchmark-fixes.ts",
+    "scripts/compare-fixes.ts"
   ]
 }
