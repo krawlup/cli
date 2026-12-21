@@ -1,10 +1,16 @@
+import { createParser } from 'eventsource-parser'
+import { formatSpend, usageRows, type WriteParts } from './turn-display.js'
 import { randomUUID, createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { privateFile, storageDirectory } from '../connect/private-storage.js'
+import { renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { bearer, forceRefresh, getSession } from '../api/session.js'
+import { agentFetch } from '../lib/errors.js'
 import { CLI_VERSION } from '../lib/version.js'
 import type { ProviderId, Model, Turn, Result } from './contracts.js'
+
+import { forge, hosted, type ForgeContext } from './forge-transport.js'
+export { forgeUrl } from './forge-transport.js'
 
 const directory = join(homedir(), '.krawlup')
 const keyPath = join(directory, 'opencode-go.key')
@@ -15,13 +21,13 @@ const goKey = () => {
   const envKey = process.env.OPENCODE_GO_API_KEY?.trim()
   if (envKey) return envKey
   try {
-    return readFileSync(keyPath, 'utf8').trim()
+    return privateFile(keyPath).trim()
   } catch {
     return ''
   }
 }
 function saveLocal(path: string, data: string) {
-  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  storageDirectory(directory, true)
   const tmp = path + '.' + randomUUID()
   writeFileSync(tmp, data, { mode: 0o600, flag: 'wx' })
   renameSync(tmp, path)
@@ -31,108 +37,49 @@ const headers = (key: string) => ({
   'user-agent': ua,
   'content-type': 'application/json',
 })
-export function forgeUrl(api: string, path: string): string {
-  const prefix = new URL(api).hostname === 'api.krawlup.com' ? '' : '/api'
-  return api.replace(/\/+$/, '') + prefix + '/agent/v1/' + path
+export async function balance(signal?: AbortSignal): Promise<{ available: number; reserved: number; eligible: boolean }> {
+  const data = await hosted('credits', undefined, signal)
+  if (!Number.isFinite(data?.available) || !Number.isFinite(data.reserved) || data.reserved < 0 ||
+      typeof data.eligible !== 'boolean') throw new Error('Invalid Forge credit balance. Check /balance before retrying.')
+  return data
 }
 
-async function hosted(path: string, body?: object, signal?: AbortSignal) {
-  const session = getSession()
-  if (!session) throw new Error('Sign in using krawlup login --agent')
-  const url = forgeUrl(session.api, path)
-  const payload = body ? JSON.stringify(body) : undefined
-  const request = (token: string) => fetch(url, {
-    method: body ? 'POST' : 'GET',
-    redirect: 'error',
-    headers: headers(token),
-    body: payload,
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000),
-  })
-  const token = await bearer()
-  let res = await request(token)
-  if (res.status === 401 && session.kind === 'oauth') {
-    signal?.throwIfAborted()
-    await res.body?.cancel().catch(() => {})
-    if (await bearer() === token) await forceRefresh()
-    res = await request(await bearer())
+const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+const amount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0
+
+function validUsage(row: unknown, summary: boolean) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return false
+  const data = row as Record<string, unknown>
+  const { inputTokens, outputTokens, cachedTokens = 0, cacheWriteTokens = 0 } = data
+  if (summary || inputTokens !== undefined || outputTokens !== undefined) {
+    if (!count(inputTokens) || !count(outputTokens)) return false
   }
-  if (!res.ok) {
-    if ([401, 403].includes(res.status))
-      throw new Error('Check your paid subscription and run krawlup login --agent to authorize Forge.')
-    throw new Error('Forge request failed (' + res.status + '). Check /usage before retrying.')
-  }
-  return (await res.json()) as any
+  return count(data.requests) && amount(data.credits) &&
+    (data.projectLabel == null || typeof data.projectLabel === 'string') &&
+    count(cachedTokens) && count(cacheWriteTokens) &&
+    (inputTokens === undefined || cachedTokens + cacheWriteTokens <= inputTokens) &&
+    (data.cacheSavedCredits === undefined || amount(data.cacheSavedCredits))
 }
-export async function balance(): Promise<{ available: number; reserved: number; eligible: boolean }> {
-  return hosted('credits')
+
+export async function usageData(signal?: AbortSignal) {
+  const data = await hosted('usage', undefined, signal)
+  if (!validUsage(data?.summary, true) || !Array.isArray(data.projects) ||
+      !data.projects.every((row: unknown) => validUsage(row, false)))
+    throw new Error('Invalid Forge usage report. Retry the usage command.')
+  return { summary: data.summary, projects: data.projects }
 }
-export async function usage(): Promise<string> {
-  const { summary, projects } = await hosted('usage')
+
+export async function usage(write?: WriteParts, signal?: AbortSignal): Promise<string> {
+  const { summary, projects } = await usageData(signal)
+  if (write) { write(usageRows(summary, projects)); return '' }
   return [
-    `Forge · ${summary.requests} requests · ${summary.inputTokens} input · ${summary.outputTokens} output · ${summary.credits} credits`,
-    ...projects.slice(0, 15).map((r: any) => `${r.projectLabel}  ${r.requests} requests  ${r.credits} credits`),
+    `Forge · ${summary.requests} requests · ${summary.inputTokens} input · ${summary.outputTokens} output · ${formatSpend(summary.credits)} credits`,
+    ...(Number.isFinite(summary.cachedTokens) && Number.isFinite(summary.cacheSavedCredits)
+      ? [`Provider cache · ${summary.cachedTokens} input tokens reused · ${formatSpend(summary.cacheSavedCredits)} credits saved`]
+      : []),
+    ...projects.slice(0, 15).map((r: any) => `${r.projectLabel || 'Unnamed project'}  ${r.requests} requests  ${formatSpend(r.credits)} credits`),
   ].join('\n')
 }
-async function forge(turn: Turn, onText: (text: string) => void, signal?: AbortSignal): Promise<Result> {
-  signal?.throwIfAborted()
-  const requestId = randomUUID()
-  const path = 'tasks/' + encodeURIComponent(turn.taskId) + '/'
-  const data = Buffer.from(JSON.stringify(turn)).toString('base64')
-  const chunks = Math.ceil(data.length / 60000)
-  if (chunks > 128) throw new Error('Use /compact before uploading this context.')
-  const cancel = () => {
-    void hosted(path + 'cancel', { requestId }).catch(() => {})
-  }
-  signal?.addEventListener('abort', cancel, { once: true })
-  try {
-    for (let index = 0; index < chunks; index++) {
-      await hosted(
-        'tasks',
-        { requestId, taskId: turn.taskId, index, data: data.slice(index * 60000, (index + 1) * 60000) },
-        signal,
-      )
-    }
-    await hosted(path + 'turns', { requestId, chunks }, signal)
-    let cursor = 0,
-      text = '',
-      failures = 0
-    const deadline = Date.now() + 720000
-    while (Date.now() < deadline) {
-      signal?.throwIfAborted()
-      let events: any[]
-      try {
-        events = (await hosted(path + 'events?requestId=' + requestId + '&cursor=' + cursor, undefined, signal))
-          .events
-        failures = 0
-      } catch (err) {
-        if (++failures > 2 || signal?.aborted) throw err
-        await new Promise((resolve) => setTimeout(resolve, 500))
-        continue
-      }
-      for (const item of events) {
-        cursor++
-        if (item.error) throw new Error(item.error)
-        if (item.delta) {
-          text += item.delta
-          onText(item.delta)
-        }
-        if (item.done)
-          return {
-            text,
-            inputTokens: item.inputTokens,
-            outputTokens: item.outputTokens,
-            credits: item.credits,
-            balance: item.balance,
-          }
-      }
-      if (events.length) await new Promise((resolve) => setTimeout(resolve, 400))
-    }
-    throw new Error('Forge timed out. Check /usage before retrying.')
-  } finally {
-    signal?.removeEventListener('abort', cancel)
-  }
-}
-
 // Catalog data and the disk cache are untrusted. Never send a key off Go.
 export function goBase(value: unknown) {
   if (
@@ -184,9 +131,9 @@ export function goModels(data: any[], extended: any): Model[] {
     ]
   })
 }
-async function discover(key: string) {
+async function discover(key: string, signal?: AbortSignal) {
   const get = async (url: string) => {
-    const res = await fetch(url, { headers: headers(key), redirect: 'error', signal: AbortSignal.timeout(15000) })
+    const res = await agentFetch('OpenCode Go', url, { headers: headers(key), redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) })
     if (!res.ok)
       throw new Error('OpenCode Go catalog unavailable (' + res.status + '). Check your Go key and subscription.')
     return res.json() as Promise<any>
@@ -202,6 +149,7 @@ async function discover(key: string) {
 export async function connectGo(key: string): Promise<void> {
   if (!key.trim()) {
     try {
+      storageDirectory(directory)
       unlinkSync(keyPath)
     } catch (err: any) {
       if (err.code !== 'ENOENT') throw err
@@ -211,17 +159,50 @@ export async function connectGo(key: string): Promise<void> {
   await discover(key.trim())
   saveLocal(keyPath, key.trim())
 }
-export async function models(provider: ProviderId, refresh = false): Promise<Model[]> {
+// Only a live preflight caller receives the wallet snapshot. Keep it out
+// of the model object, the five-minute catalog cache and session history.
+export type PreflightSnapshot = { available?: number }
+
+// The gateway reserves input separately. A limit equal to the output
+// floor cannot fund a turn, even before the prompt has been assembled.
+export function requireForgeBudget(model: Model, available: number, limit: number | undefined, option: '/budget' | '--budget') {
+  const floor = model.minimumFixCredits ?? 0
+  if (floor >= (limit ?? Infinity))
+    throw new Error('Increase ' + option + '. The output reservation needs at least ' + floor + ' credits plus input. Only measured usage is charged.')
+  if (floor >= available) throw new Error('Insufficient available credits for the minimum model reservation plus input.')
+  if (floor >= (model.dailyRemaining ?? Infinity)) throw new Error('The remaining daily limit cannot cover the minimum model reservation plus input.')
+  if (floor >= (model.taskLimit ?? Infinity)) throw new Error('The dashboard task limit cannot cover the minimum model reservation plus input.')
+}
+
+export async function models(provider: ProviderId, refresh = false, signal?: AbortSignal, snapshot?: PreflightSnapshot): Promise<Model[]> {
   if (provider === 'hosted') {
-    const c = await hosted('config')
+    const c = await hosted(snapshot ? 'config?preflight=1' : 'config', undefined, signal)
+    if (!Number.isSafeInteger(c?.contextWindow) || !Number.isSafeInteger(c.maxOutputTokens) ||
+        c.maxOutputTokens < 1 || c.maxOutputTokens >= c.contextWindow ||
+        (c.enabled !== undefined && c.enabled !== true) ||
+        (c.streamTurns !== undefined && typeof c.streamTurns !== 'boolean') ||
+        (c.maxSubagents !== undefined && (!count(c.maxSubagents) || c.maxSubagents > 2)) ||
+        (c.lowBalance !== undefined && !amount(c.lowBalance)) ||
+        (c.minimumFixCredits !== undefined && !amount(c.minimumFixCredits)) ||
+        (c.dailyRemaining != null && !amount(c.dailyRemaining)) ||
+        (c.taskLimit != null && (!amount(c.taskLimit) || c.taskLimit === 0)))
+      throw new Error('Invalid Forge model limits. Check the server configuration.')
+    if (snapshot && c.availableCredits !== undefined) {
+      if (!Number.isFinite(c.availableCredits)) throw new Error('Invalid Forge credit balance.')
+      snapshot.available = c.availableCredits
+    }
     return [
       {
         id: 'forge',
         name: 'Krawlup Forge',
+        ...(c.streamTurns === true && { streamTurns: true }),
         contextWindow: c.contextWindow,
         maxOutputTokens: c.maxOutputTokens,
         maxSubagents: c.maxSubagents,
         lowBalance: c.lowBalance,
+        minimumFixCredits: c.minimumFixCredits,
+        dailyRemaining: c.dailyRemaining,
+        taskLimit: c.taskLimit,
         efforts: [],
       },
     ]
@@ -232,7 +213,7 @@ export async function models(provider: ProviderId, refresh = false): Promise<Mod
   const account = createHash('sha256').update(key).digest('hex')
   if (!refresh) {
     try {
-      const entry = JSON.parse(readFileSync(cache, 'utf8'))
+      const entry = JSON.parse(privateFile(cache))
       if (
         entry.schema === 2 &&
         entry.account === account &&
@@ -244,7 +225,8 @@ export async function models(provider: ProviderId, refresh = false): Promise<Mod
       /* Cache miss */
     }
   }
-  const result = await discover(key)
+  const result = await discover(key, signal)
+  signal?.throwIfAborted()
   saveLocal(cache, JSON.stringify({ schema: 2, account, at: Date.now(), models: result }))
   return result
 }
@@ -291,53 +273,72 @@ export function goRequest(model: Model, effort: string | undefined, turn: Turn) 
     },
   }
 }
-export async function readGoStream(response: Response, onText: (chunk: string) => void): Promise<Result> {
+export async function readGoStream(response: Response, onText: (chunk: string) => void, family?: Model['family']): Promise<Result> {
   if (!response.body) throw new Error('Missing response stream.')
   let text = '',
     inputTokens = 0,
     outputTokens = 0,
     finished = false,
-    buffer = ''
-  const decoder = new TextDecoder()
+    terminal = false
+  const decoder = new TextDecoder('utf-8', { fatal: true })
   const reader = response.body.getReader()
-  while (true) {
-    const { done, value } = await reader.read()
-    buffer += decoder.decode(value, { stream: !done }) + (done ? '\n' : '')
-    const rows = buffer.split('\n')
-    buffer = rows.pop()!
-    for (const row of rows) {
-      if (!row.startsWith('data:')) continue
-      const data = row.slice(5).trim()
-      if (data === '[DONE]') {
-        finished = true
-        continue
+  const invalid = () => new Error('OpenCode Go returned an invalid event.')
+  const parser = createParser({
+    maxBufferSize: 4 * 1024 * 1024,
+    onError(error) {
+      if (error.type === 'max-buffer-size-exceeded') throw invalid()
+    },
+    onEvent({ data }) {
+      if (terminal || !data.trim()) return
+      if (data.trim() === '[DONE]') {
+        // A transport marker alone cannot establish successful completion.
+        if (!finished) throw invalid()
+        terminal = true
+        return
       }
-      if (!data) continue
-      const event = JSON.parse(data)
-      if (event.error || ['error', 'response.failed', 'response.incomplete'].includes(event.type))
-        throw new Error('OpenCode Go could not complete this response.')
-      if (event.choices?.[0]?.finish_reason === 'length' ||
-          ['max_tokens', 'model_context_window_exceeded'].includes(event.delta?.stop_reason)) {
+      let event
+      try { event = JSON.parse(data) } catch { throw invalid() }
+      if (!event || typeof event !== 'object' || Array.isArray(event)) throw invalid()
+      if (family && ((event.choices && family !== 'chat') ||
+          (typeof event.type === 'string' && event.type.startsWith('response.') && family !== 'responses') ||
+          ((event.type === 'message_stop' || event.type === 'content_block_delta') && family !== 'messages'))) throw invalid()
+      const finish = event.choices?.[0]?.finish_reason
+      const stop = event.delta?.stop_reason
+      if (finish === 'length' || ['max_tokens', 'model_context_window_exceeded'].includes(stop))
         throw new Error('OpenCode Go reached the model output limit before completing this response.')
-      }
-      const delta =
-        event.choices?.[0]?.delta?.content ??
-        (event.type === 'response.output_text.delta' ? event.delta : event.delta?.text)
-      if (typeof delta === 'string') {
+      if (event.error || ['error', 'response.failed', 'response.incomplete', 'response.cancelled'].includes(event.type) ||
+          (finish != null && finish !== 'stop') || (stop != null && !['end_turn', 'stop_sequence'].includes(stop)) ||
+          (event.type === 'response.completed' && event.response?.status != null && event.response.status !== 'completed'))
+        throw new Error('OpenCode Go could not complete this response.')
+      const delta = event.choices?.[0]?.delta?.content ??
+        (event.type === 'response.output_text.delta' ? event.delta :
+          event.type === 'content_block_delta' && event.delta?.type === 'text_delta' ? event.delta.text : undefined)
+      if (typeof delta === 'string' && delta.length) {
+        if (finished || text.length + delta.length > 4 * 1024 * 1024) throw invalid()
         text += delta
         onText(delta)
       }
       const u = event.usage ?? event.response?.usage ?? event.message?.usage
       inputTokens = u?.prompt_tokens ?? u?.input_tokens ?? inputTokens
       outputTokens = u?.completion_tokens ?? u?.output_tokens ?? outputTokens
-      if (
-        event.type === 'message_stop' ||
-        event.type === 'response.completed' ||
-        event.choices?.[0]?.finish_reason
-      )
+      if (![inputTokens,outputTokens].every(n => Number.isSafeInteger(n) && n >= 0)) throw invalid()
+      // Chat can deliver usage after finish_reason, before [DONE].
+      if (finish === 'stop') finished = true
+      if (event.type === 'message_stop' || event.type === 'response.completed') {
         finished = true
+        terminal = true
+      }
+    },
+  })
+  try {
+    while (!terminal) {
+      const { done, value } = await reader.read()
+      parser.feed(decoder.decode(value, { stream: !done }) + (done ? '\n\n' : ''))
+      if (done) break
     }
-    if (done) break
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
   if (!finished || !text) throw new Error('OpenCode Go stream ended before a complete reply.')
   return { text, inputTokens, outputTokens, credits: 0 }
@@ -349,12 +350,13 @@ export async function complete(
   turn: Turn,
   onText: (chunk: string) => void,
   signal?: AbortSignal,
+  context?: ForgeContext,
 ): Promise<Result> {
-  if (provider === 'hosted') return forge(turn, onText, signal)
+  if (provider === 'hosted') return forge(turn, onText, signal, context, model.streamTurns)
   const key = goKey()
   if (!key) throw new Error('Connect OpenCode Go first.')
   const { path, body } = goRequest(model, effort, turn)
-  const res = await fetch(goBase(model.goBase) + path, {
+  const res = await agentFetch('OpenCode Go', goBase(model.goBase) + path, {
     method: 'POST',
     headers: {
       ...headers(key),
@@ -369,7 +371,7 @@ export async function complete(
     throw new Error(
       res.status === 429
         ? 'OpenCode Go rate limit reached. Try later.'
-        : 'OpenCode Go request failed (' + res.status + '). Check /provider or /context refresh.',
+        : 'OpenCode Go request failed (' + res.status + '). Check /provider and /model.',
     )
-  return readGoStream(res, onText)
+  return readGoStream(res, onText, model.family ?? 'chat')
 }
