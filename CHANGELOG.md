@@ -4,9 +4,22 @@ All notable changes to `@krawlup/cli` are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/) and the package
 uses [semantic versioning](https://semver.org/).
 
+## 2.0.0
+
+- Focus the agent on selected findings for linked websites. Retire general
+  coding prompts and `--legacy`. Use Node.js 22 or newer.
+- Route hosted agent requests through `agents.krawlup.com` while preserving custom API bases.
+- Run linked finding reads with `agent --json`. Use headless `ask`, `plan`,
+  `fix`, `verify` or `recover` for automation. OpenCode Go remains interactive.
+- Reuse encrypted context across turns and resume interrupted Forge streams.
+- Add sandboxed npm verification, session-only installations and scoped command grants.
+- Keep file and sandbox protections active in full-access mode.
+- Preview support tickets with `/report` in agent chat or `krawlup bug`.
+  Submission requires explicit approval, with a separate choice to share diagnostics.
+
 ## 1.5.0
 
-- Link an owned Krawlup product and one or more source roots with
+- Link an owned krawlup product and one or more source roots with
   `krawlup init`. Use `krawlup project` to view the link and `krawlup unlink`
   to remove it.
 - `krawlup agent` opens a prioritized website findings dashboard. Select a
@@ -21,7 +34,7 @@ uses [semantic versioning](https://semver.org/).
 
 - **Terminal coding agent (Agent V1).** Adds interactive and one-shot `agent`,
   `ask`, `plan`, and `fix` commands; read-only review and command-based verification;
-  Krawlup Forge and direct OpenCode Go providers; local project sessions;
+  krawlup Forge and direct OpenCode Go providers; local project sessions;
   permission controls, Forge budgets, usage and wallet commands, optional
   read-only helper agents, and configurable per-model context compaction.
   Forge requires an eligible paid monthly or yearly subscription, excluding
