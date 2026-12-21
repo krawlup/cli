@@ -75,10 +75,11 @@ describe('store cache', () => {
 })
 
 describe('overview arg parsing', () => {
-  it('accepts known ranges and sorts, defaults 7d/visitors, ignores junk', () => {
+  it('accepts known ranges and sorts, defaults 7d/visitors, rejects unsupported or conflicting options', () => {
     expect(parseOverviewArgs([])).toEqual({ range: '7d', sortBy: 'visitors' })
     expect(parseOverviewArgs(['30d', 'revenue'])).toEqual({ range: '30d', sortBy: 'revenue' })
     expect(parseOverviewArgs(['lifetime', 'score', '--json'])).toEqual({ range: 'lifetime', sortBy: 'score' })
-    expect(parseOverviewArgs(['nonsense'])).toEqual({ range: '7d', sortBy: 'visitors' })
+    for (const args of [['14d'], ['7d','30d'],['score','views'],['nonsense']]) expect(() => parseOverviewArgs(args)).toThrow(/overview/)
+    expect(parseOverviewArgs(['avgrevenue','90d'])).toEqual({range:'90d',sortBy:'avgRevenue'})
   })
 })

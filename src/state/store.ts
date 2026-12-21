@@ -47,20 +47,19 @@ export const CACHE_TTLS = {
 } as const
 
 /** Read-through TTL cache with in-flight dedupe. Never caches rejections. */
-export async function cached<T>(key: string, ttlMs: number, loader: () => Promise<T>): Promise<T> {
+export async function cached<T>(key: string, ttlMs: number, loader: () => Promise<T>, shouldCache?: (value:T) => boolean): Promise<T> {
   const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < ttlMs) return hit.value as T
+  if (hit && Date.now() - hit.at < ttlMs) return structuredClone(hit.value) as T
   const pending = inflight.get(key)
-  if (pending) return pending as Promise<T>
+  if (pending) return structuredClone(await pending) as T
   const p = loader()
     .then((value) => {
-      storeCached(key, { at: Date.now(), value })
-      inflight.delete(key)
+      // Logout, a mutation or another login can invalidate a pending read.
+      if (inflight.get(key) === p && (!shouldCache || shouldCache(value))) storeCached(key, { at: Date.now(), value: structuredClone(value) })
       return value
     })
-    .catch((e) => {
-      inflight.delete(key)
-      throw e
+    .finally(() => {
+      if (inflight.get(key) === p) inflight.delete(key)
     })
   inflight.set(key, p)
   return p
@@ -82,14 +81,35 @@ function storeCached(key: string, entry: CacheEntry): void {
 }
 
 export function invalidate(prefix: string): void {
-  for (const key of [...cache.keys()]) {
+  for (const key of new Set([...cache.keys(), ...inflight.keys()])) {
     // Exact match, or a full-segment prefix — 'insights|acme' must not
     // evict 'insights|acme-beta'.
-    if (key === prefix || key.startsWith(`${prefix}|`)) cache.delete(key)
+    if (key === prefix || key.startsWith(`${prefix}|`)) {
+      cache.delete(key)
+      inflight.delete(key)
+    }
   }
 }
 
+export function invalidateCards(productKey: string): void {
+  invalidate(cacheKey(['fixcards', productKey]))
+  invalidate(cacheKey(['insights', productKey]))
+  invalidate('subscription')
+}
+
+// A scan can change the reservation on submit and again on settlement.
+// Discard reads that started before either transition, including pending ones.
+export function invalidateScan(productKey: string): void {
+  invalidateCards(productKey)
+  invalidate(cacheKey(['history', productKey]))
+  invalidate(cacheKey(['ranks', productKey]))
+  invalidate(cacheKey(['ideas', productKey]))
+  invalidate('overview')
+  invalidate('statuses')
+}
+
 export function clearCache(): void {
+  inflight.clear()
   cache.clear()
 }
 

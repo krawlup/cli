@@ -11,7 +11,7 @@
  *      ports per RFC 8252 §7.3)
  *   3. start a loopback HTTP listener on an ephemeral port
  *   4. open the browser at /oauth/authorize with PKCE (S256) and
- *      scope="read rescan submit" — plus agent:spend for an explicit Forge login
+ *      scope="read rescan submit agent:spend" by default, or read only on request
  *   5. catch the ?code= redirect, exchange it (with the verifier) for
  *      access + refresh tokens
  * Refresh tokens rotate on every use server-side; refreshSession() stores
@@ -24,8 +24,10 @@ import { createServer } from 'node:http'
 import { deviceHeaders } from '../connect/identity.js'
 import { assertApiBase } from '../connect/credentials.js'
 
+import { oauthBase } from './origins.js'
+
 const DISCOVERY_PATH = '/.well-known/oauth-authorization-server'
-const SCOPES = 'read rescan submit'
+const SCOPES = 'read rescan submit agent:spend'
 const CLIENT_NAME = 'Krawlup CLI'
 
 export interface ServerMetadata {
@@ -68,12 +70,16 @@ export function newState(): string {
 // ── Discovery + registration ───────────────────────────────────────
 
 export async function discoverMetadata(apiBase: string): Promise<ServerMetadata> {
-  const res = await fetch(`${apiBase}${DISCOVERY_PATH}`, {
+  assertApiBase(apiBase)
+  const issuer = oauthBase(apiBase)
+  const res = await fetch(`${issuer}${DISCOVERY_PATH}`, {
+    redirect: 'error',
     headers: { accept: 'application/json' },
     signal: AbortSignal.timeout(15_000),
   })
   if (!res.ok) throw new OAuthError(`could not read the krawlup OAuth metadata (HTTP ${res.status})`)
-  const json = (await res.json()) as Partial<ServerMetadata>
+  const json = (await res.json()) as Partial<ServerMetadata> & { issuer?: string }
+  if (json.issuer !== undefined && json.issuer !== issuer) throw new OAuthError('Unexpected OAuth issuer.')
   for (const key of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint'] as const) {
     if (!json[key]) throw new OAuthError(`krawlup OAuth metadata is missing ${key}`)
   }
@@ -81,7 +87,13 @@ export async function discoverMetadata(apiBase: string): Promise<ServerMetadata>
   // hostile or misconfigured metadata doc must not be allowed to point them
   // at plain-http or third-party hosts. Same policy as the API base itself.
   for (const key of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint', 'revocation_endpoint'] as const) {
-    if (json[key]) assertApiBase(json[key]!)
+    const endpoint = json[key]
+    if (endpoint === undefined && key === 'revocation_endpoint') continue
+    if (typeof endpoint !== 'string') throw new OAuthError('Invalid OAuth endpoint.')
+    assertApiBase(endpoint)
+    if (new URL(endpoint).origin !== new URL(issuer).origin) {
+      throw new OAuthError('OAuth endpoint does not belong to the configured issuer.')
+    }
   }
   return json as ServerMetadata
 }
@@ -93,7 +105,7 @@ export interface ClientRegistration {
 
 export async function registerClient(registrationEndpoint: string, redirectUri: string): Promise<string> {
   const res = await fetch(registrationEndpoint, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: { 'content-type': 'application/json', accept: 'application/json', ...(await deviceHeaders()) },
     body: JSON.stringify({
       client_name: CLIENT_NAME,
@@ -197,7 +209,7 @@ export function buildAuthorizeUrl(input: {
   redirectUri: string
   verifier: string
   state: string
-  agent?: boolean
+  readOnly?: boolean
 }): string {
   // No RFC 8707 `resource` parameter: the API accepts several spellings of
   // its own URL but none covers both possible API bases (site origin vs API
@@ -207,7 +219,7 @@ export function buildAuthorizeUrl(input: {
     response_type: 'code',
     client_id: input.clientId,
     redirect_uri: input.redirectUri,
-    scope: input.agent ? SCOPES + ' agent:spend' : SCOPES,
+    scope: input.readOnly ? 'read' : SCOPES,
     state: input.state,
     code_challenge: codeChallenge(input.verifier),
     code_challenge_method: 'S256',
@@ -219,7 +231,7 @@ export function buildAuthorizeUrl(input: {
 
 async function tokenRequest(tokenEndpoint: string, params: URLSearchParams): Promise<TokenPair> {
   const res = await fetch(tokenEndpoint, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', ...(await deviceHeaders()) },
     body: params.toString(),
     signal: AbortSignal.timeout(15_000),
@@ -271,9 +283,10 @@ export async function refreshTokens(input: {
 }
 
 export async function revokeSession(revocationEndpoint: string, clientId: string, token: string): Promise<void> {
+  if (!revocationEndpoint) return
   // Best-effort: the local session is deleted regardless.
   await fetch(revocationEndpoint, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: { 'content-type': 'application/x-www-form-urlencoded', ...(await deviceHeaders()) },
     body: new URLSearchParams({ client_id: clientId, token }).toString(),
     signal: AbortSignal.timeout(15_000),
@@ -291,7 +304,7 @@ export async function openBrowser(url: string): Promise<boolean> {
     process.platform === 'darwin'
       ? [{ cmd: 'open', args: [url] }]
       : process.platform === 'win32'
-        ? [{ cmd: 'cmd', args: ['/c', 'start', '', url] }]
+        ? [{ cmd: 'explorer.exe', args: [url] }]
         : [{ cmd: 'xdg-open', args: [url] }]
   for (const c of candidates) {
     try {
@@ -332,7 +345,7 @@ export function pickClientId(
  */
 export async function browserLogin(input: {
   metadata: ServerMetadata
-  agent?: boolean
+  readOnly?: boolean
   /** A previously persisted client_id — reused when the server still knows it. */
   priorClientId?: string
   onAuthorizeUrl: (url: string) => void
@@ -341,10 +354,7 @@ export async function browserLogin(input: {
   // anything that was not minted by this very flow.
   const verifier = newCodeVerifier()
   const state = newState()
-  // A reused client_id the server no longer knows fails at the authorize
-  // page and never redirects; a shorter first-attempt window keeps that
-  // failure bounded — the caller retries once on a fresh registration
-  // (which gets the full window for the real consent).
+  // A stale registration may never redirect. Bound the wait without reopening consent.
   const loopback = await captureLoopbackRedirect(input.priorClientId ? 120_000 : 5 * 60_000, state)
   const redirectUri = `http://127.0.0.1:${loopback.port}/callback`
   try {
@@ -361,13 +371,13 @@ export async function browserLogin(input: {
       redirectUri,
       verifier,
       state,
-      agent: input.agent,
+      readOnly: input.readOnly,
     })
     input.onAuthorizeUrl(authorizeUrl)
 
     const landed = await loopback.result
     if (landed.error || !landed.code) {
-      throw new OAuthError(landed.errorDescription || landed.error || 'the browser login was cancelled')
+      throw new OAuthError(landed.errorDescription || landed.error || 'the browser login was cancelled', landed.error ?? undefined)
     }
     // Defense in depth — the capture already refuses mismatched states;
     // this also covers a resolved-but-missing state param.

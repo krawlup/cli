@@ -7,7 +7,8 @@
  * CI without it) and you are a new device as far as anyone can tell.
  */
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile, rm } from 'node:fs/promises'
+import { privateFile, storageDirectory } from './private-storage.js'
+import { writeFile, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 // The bundler inlines this at build time (the bundled single file has no
@@ -21,36 +22,57 @@ export const CLI_VERSION = cliVersion
 
 const deviceIdFile = () => join(homedir(), '.krawlup', 'device-id')
 let cached: string | null = null
+let initializing: Promise<string> | undefined
+let forgetting: Promise<void> | undefined
 
 export async function getDeviceId(): Promise<string> {
+  if (forgetting) await forgetting
   if (cached) return cached
+  initializing ??= initializeDevice().finally(() => { initializing = undefined })
+  return initializing
+}
+
+function storedDeviceId() {
+  const existing = privateFile(deviceIdFile()).trim()
+  return /^[0-9a-f-]{16,64}$/i.test(existing) ? existing : null
+}
+
+async function initializeDevice(): Promise<string> {
   // Test/CI escape: keep the id in memory, never touch the real HOME.
   if (process.env.KRAWLUP_SKIP_DEVICE_FILE) {
     cached ??= randomUUID()
     return cached
   }
   try {
-    const existing = (await readFile(deviceIdFile(), 'utf8')).trim()
-    if (/^[0-9a-f-]{16,64}$/i.test(existing)) {
-      cached = existing
-      return cached
-    }
+    const existing = storedDeviceId()
+    if (existing) return cached = existing
   } catch {
     /* first run */
   }
   const fresh = randomUUID()
   try {
-    await mkdir(join(deviceIdFile(), '..'), { recursive: true })
-    await writeFile(deviceIdFile(), `${fresh}\n`, { mode: 0o600 })
-  } catch {
-    /* read-only HOME (CI) — the id is still stable for this process */
+    storageDirectory(join(deviceIdFile(), '..'), true)
+    await writeFile(deviceIdFile(), `${fresh}\n`, { mode: 0o600, flag: 'wx' })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      // A second process may have won the exclusive create.
+      try { return cached = storedDeviceId() ?? fresh } catch { /* private storage unavailable */ }
+    }
+    // In read-only CI keep the same id for the lifetime of this process.
   }
   cached = fresh
   return cached
 }
 
-export async function forgetDeviceId(): Promise<void> {
+export function forgetDeviceId(): Promise<void> {
+  forgetting ??= removeDevice().finally(() => { forgetting = undefined })
+  return forgetting
+}
+
+async function removeDevice(): Promise<void> {
+  await initializing
   cached = null
+  storageDirectory(join(deviceIdFile(), '..'), true)
   await rm(deviceIdFile(), { force: true })
 }
 

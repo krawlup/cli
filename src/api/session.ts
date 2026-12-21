@@ -115,7 +115,20 @@ export async function forceRefresh(): Promise<void> {
   await refreshSession(s)
 }
 
+// Startup can request config, wallet and the report together. Join only a
+// refresh of the exact in-memory login snapshot. Independent processes still
+// serialize through the on-disk lock and check the stored session version.
+const refreshing = new WeakMap<OAuthSession, Promise<string>>()
+
 function refreshSession(expected: OAuthSession): Promise<string> {
+  const pending = refreshing.get(expected)
+  if (pending) return pending
+  const rotation = rotateSession(expected).finally(() => refreshing.delete(expected))
+  refreshing.set(expected, rotation)
+  return rotation
+}
+
+function rotateSession(expected: OAuthSession): Promise<string> {
   return withSessionLock(async (assertHeld) => {
     const stored = activeSession(expected)
     if (stored.refreshToken !== expected.refreshToken && stored.expiresAt > Date.now()) {

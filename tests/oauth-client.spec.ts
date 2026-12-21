@@ -2,7 +2,7 @@
  * The OAuth client contracts: PKCE shape, the loopback redirect capture
  * (we complete the flow ourselves against the listener the way the browser
  * would), and the authorize URL carrying exactly the consent scopes the
- * server now grants (read rescan submit).
+ * server now grants (read rescan submit agent:spend).
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { request as httpRequest } from 'node:http'
@@ -47,7 +47,7 @@ describe('pkce + state', () => {
 })
 
 describe('authorize url', () => {
-  it('requests spend permission only for an explicit agent login', () => {
+  it('includes Forge by default and restricts explicit read-only logins', () => {
     const auth = {
       authorizationEndpoint: 'https://krawlup.com/oauth/authorize',
       clientId: 'abc',
@@ -55,9 +55,9 @@ describe('authorize url', () => {
       verifier: newCodeVerifier(),
       state: 'st4te',
     }
-    expect(new URL(buildAuthorizeUrl(auth)).searchParams.get('scope')).toBe('read rescan submit')
-    expect(new URL(buildAuthorizeUrl({ ...auth, agent: true })).searchParams.get('scope'))
-      .toBe('read rescan submit agent:spend')
+    expect(new URL(buildAuthorizeUrl(auth)).searchParams.get('scope')).toBe('read rescan submit agent:spend')
+    expect(new URL(buildAuthorizeUrl({ ...auth, readOnly: true })).searchParams.get('scope'))
+      .toBe('read')
   })
 
   it('carries code + PKCE S256 + the full consent scope, and NO resource indicator', () => {
@@ -72,7 +72,7 @@ describe('authorize url', () => {
     expect(url.searchParams.get('response_type')).toBe('code')
     expect(url.searchParams.get('client_id')).toBe('abc')
     expect(url.searchParams.get('redirect_uri')).toBe('http://127.0.0.1:9999/callback')
-    expect(url.searchParams.get('scope')).toBe('read rescan submit')
+    expect(url.searchParams.get('scope')).toBe('read rescan submit agent:spend')
     expect(url.searchParams.get('code_challenge_method')).toBe('S256')
     expect(url.searchParams.get('state')).toBe('st4te')
     // The server accepts several spellings but none covers both possible API

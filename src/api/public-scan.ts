@@ -27,6 +27,7 @@
  */
 import { assertApiBase, defaultApi } from '../connect/credentials.js'
 import { deviceHeaders } from '../connect/identity.js'
+import { publicBase } from './origins.js'
 import { bearer, getSession } from './session.js'
 import { UNKNOWN_SCAN_CONFIG, scansSpentMessage, type ScanConfig } from '../lib/scan-allowance.js'
 
@@ -352,7 +353,7 @@ async function composeSignal(timeoutMs: number, outer?: AbortSignal): Promise<{ 
 function parseApiBase(apiBase?: string): string {
   const base = (apiBase ?? defaultApi()).replace(/\/+$/, '')
   assertApiBase(base)
-  return base
+  return publicBase(base)
 }
 
 /**
@@ -365,7 +366,7 @@ function parseApiBase(apiBase?: string): string {
 async function sessionBearer(apiBase: string): Promise<string | null> {
   const session = getSession()
   if (!session || session.kind !== 'oauth') return null
-  if (session.api.replace(/\/+$/, '') !== apiBase) return null
+  if (publicBase(session.api) !== apiBase) return null
   try {
     return await bearer()
   } catch {

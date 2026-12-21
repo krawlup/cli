@@ -7,7 +7,14 @@
 export interface SubscriptionSummary {
   plan?: { planId?: string; name?: string; price?: number; currency?: string; duration?: string } | null
   status?: string
-  planActive?: boolean
+  active?: boolean
+  trial?: { endsAt: string } | null
+  inGracePeriod?: boolean
+  gracePeriodEndsAt?: string | null
+  readOnly?: boolean
+  currentPeriodEnd?: string | null
+  cancelAtPeriodEnd?: boolean
+  period?: { start?: string; end?: string; resets?: string }
   abilities?: string[]
   limits?: Record<string, number>
   usage?: Record<string, any>
@@ -22,6 +29,7 @@ export interface RevenueBlock {
   rpvCents?: number | null
   currencies?: string[] | null
   mixed?: boolean
+  balances?: Array<{ currency: string; netCents: number; grossCents?: number; conversions?: number }>
   lastAt?: string | null
 }
 
@@ -117,7 +125,9 @@ export interface AnalyticsTotals {
   revenueCents?: number | null
   conversionRate?: number | null
   rpvCents?: number | null
-  deltas?: Record<string, number | null>
+  currencyCount?: number
+  revenueCurrency?: string | null
+  deltas?: Record<string, number | null> | null
 }
 
 export interface AnalyticsDailyPoint {
@@ -129,23 +139,26 @@ export interface AnalyticsDailyPoint {
   bouncePct?: number | null
 }
 
+interface CrawlCount { k: string; n: number }
+
 export interface WebsiteAnalyticsPayload {
   range?: string
   totals?: AnalyticsTotals
   daily?: AnalyticsDailyPoint[]
-  topPages?: Array<{ path?: string; page?: string; count?: number; [k: string]: any }>
-  topReferrers?: Array<{ referrer?: string; count?: number; [k: string]: any }>
-  countries?: Array<{ country?: string; count?: number; [k: string]: any }>
-  devices?: Array<{ device?: string; count?: number; [k: string]: any }>
+  topPages?: Array<{ path?: string; page?: string; n?: number; count?: number; [k: string]: any }>
+  topReferrers?: Array<{ ref?: string; referrer?: string; n?: number; count?: number; [k: string]: any }>
+  countries?: Array<{ country?: string; n?: number; count?: number; [k: string]: any }>
+  devices?: Array<{ device?: string; n?: number; count?: number; [k: string]: any }>
   entryPages?: Array<{ path?: string; n?: number; pct?: number }>
   exitPages?: Array<{ path?: string; n?: number; pct?: number }>
   /** Acquisition channels — n counts pageview hits (visitors only when the server says the range is raw-covered). */
   channels?: Array<{ channel?: string; n?: number; pct?: number; visitors?: number; revenueCents?: number }>
   utm?: Array<{ source?: string; medium?: string | null; campaign?: string | null; n?: number }>
-  goals?: Array<{ name?: string; n?: number; uniqueVisitors?: number; conversionRate?: number; revenueCents?: number }>
-  crawls?: { aiAnswers?: any[]; indexing?: any[]; training?: any[]; partial?: boolean; partialNote?: string }
+  goals?: Array<{ name?: string; n?: number; uniqueVisitors?: number; conversionRate?: number; revenueCents?: number; revenues?: Array<{ currency:string; revenueCents:number }> }>
+  crawls?: { aiAnswers?: CrawlCount[]; indexing?: CrawlCount[]; training?: CrawlCount[]; unverified?: CrawlCount[]; partial?: boolean; partialNote?: string }
   realtime?: { visitorsNow?: number; windowMinutes?: number }
-  events?: any[]
+  events?: Array<{name:string; n:number}> | null
+  note?: string
   aiInsight?: string | null
   aiInsightNote?: string
 }
@@ -154,6 +167,7 @@ export interface ScanHistoryEntry {
   at?: string
   source?: string
   snapshot?: {
+    providerHealth?: Record<string, {status?: string} | null>
     psi?: { performance?: number | null; desktop?: { performance?: number | null } | null }
     aeo?: { score?: number | null }
     cro?: { score?: number | null }
@@ -164,16 +178,23 @@ export interface ScanHistoryEntry {
   }
 }
 
+export type KeywordTrackingResult =
+  | { productKey: string; added: string[]; alreadyTracked: number; skippedCap: number; cap?: number }
+  | { productKey: string; removed: number }
+
+export interface KeywordRankCheck { at: string; position: number | null; source?: string }
+
 export interface KeywordRanksPayload {
   productKey: string
   searchConfigured?: boolean
-  tracked?: Array<{ keyword: string; latest?: number | null; best?: number | null; series?: Array<number | null> }>
+  tracked?: Array<{ keyword: string; latest?: KeywordRankCheck | number | null; best?: number | null; notRanked?: boolean; checks?: KeywordRankCheck[]; series?: Array<number | null> }>
 }
 
 export interface KeywordIdeaCluster {
+  label?: string
   name?: string
   intent?: string
-  keywords?: Array<{ keyword?: string; volume?: number | null; difficulty?: number | null; verdict?: string; [k: string]: any }>
+  keywords?: Array<{ keyword?: string; volume?: number | null; volumeEst?: {low:number;high:number}; difficultyEst?: number; fit?:number; demand?:string; competition?:string; difficulty?: number | null; verdict?: string; [k: string]: any }>
   [k: string]: any
 }
 
@@ -193,21 +214,13 @@ export interface FixCardEntry {
   card?: { what?: string; why?: string; steps?: string[] | string; agentPrompt?: string; [k: string]: any }
 }
 
-export interface RescanResult {
-  ok?: boolean
-  started?: boolean
-  productKey?: string
-  pageSpeedChecksLeft?: number | null
-  fullAnalysesLeft?: number | null
-  howToCheck?: string
-}
-
 export interface ProductStatus {
   productKey: string
   slug?: string
   title?: string
   public?: boolean
-  addedAt?: string
+  addedAt?: string | null
+  review?: string | null
 }
 
 export interface AnalyticsSnippetPayload {
@@ -219,8 +232,9 @@ export interface AnalyticsSnippetPayload {
 }
 
 export interface ReadinessPayload {
+  key?: string
   ready?: boolean
-  issues?: Array<{ level?: string; message?: string; [k: string]: any }>
+  issues?: Array<string | { level?: string; message?: string; [k: string]: any }>
   categories?: Array<{ id?: string; name?: string; [k: string]: any }>
   note?: string
 }

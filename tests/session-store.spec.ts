@@ -3,7 +3,7 @@
  * escape hatch winning over the stored session, and the https-only rule
  * for the API base (the bearer token travels on every request).
  */
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,9 +12,15 @@ let home = ''
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'krawlup-session-'))
-  process.env.HOME = home
-  delete process.env.KRAWLUP_KEY
-  delete process.env.KRAWLUP_API
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
+  vi.stubEnv('KRAWLUP_KEY', undefined)
+  vi.stubEnv('KRAWLUP_API', undefined)
+})
+
+afterEach(() => {
+  vi.unstubAllEnvs()
+  rmSync(home, { recursive: true, force: true })
 })
 
 describe('session store', () => {
@@ -30,7 +36,7 @@ describe('session store', () => {
     })
     const path = sessionPath()
     expect(existsSync(path)).toBe(true)
-    expect(statSync(path).mode & 0o777).toBe(0o600)
+    if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600)
     const loaded = loadSession()
     expect(loaded).toMatchObject({ kind: 'oauth', accessToken: 'sk_mc_aaa', refreshToken: 'sk_mr_bbb', clientId: 'client-1' })
     await forgetSession()

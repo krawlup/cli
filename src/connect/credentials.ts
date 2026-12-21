@@ -6,11 +6,11 @@
  * that is how a dev API is targeted without touching the stored session.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { rename, unlink, writeFile } from 'node:fs/promises'
+import { privateFile, storageDirectory } from './private-storage.js'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { lock } from 'proper-lockfile'
+import { lockStorage } from './storage-lock.js'
 
 export interface OAuthSession {
   kind: 'oauth'
@@ -47,11 +47,12 @@ export function assertApiBase(api: string): void {
   try {
     u = new URL(api)
   } catch {
-    throw new Error(`"${api}" is not a URL`)
+    throw new Error('The configured API address is not a URL')
   }
-  const isLocal = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1'
-  if (u.protocol !== 'https:' && !isLocal) {
-    throw new Error(`refusing "${api}" — the API base must be https (the session token travels on every request); localhost is allowed for dev`)
+  const isLocal = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]'
+  if (u.username || u.password || u.search || u.hash) throw new Error('API URLs cannot include credentials, queries, or fragments.')
+  if (u.protocol !== 'https:' && !(isLocal && u.protocol === 'http:')) {
+    throw new Error('The API base must be https. Local HTTP is allowed for development.')
   }
 }
 
@@ -68,7 +69,7 @@ export function loadSession(): Session | null {
 
 export function loadStoredSession(): OAuthSession | null {
   try {
-    const raw = JSON.parse(readFileSync(sessionFile(), 'utf8')) as Partial<OAuthSession>
+    const raw = JSON.parse(privateFile(sessionFile())) as Partial<OAuthSession>
     if (raw.kind === 'oauth' && typeof raw.accessToken === 'string' && typeof raw.refreshToken === 'string' && raw.api) {
       assertApiBase(raw.api)
       return {
@@ -93,9 +94,9 @@ export function loadStoredSession(): OAuthSession | null {
 // that temporarily stalls. A crashed owner's lock expires automatically.
 export async function withSessionLock<T>(operation: (assertHeld: () => void) => Promise<T>): Promise<T> {
   const file = sessionFile()
-  await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+  storageDirectory(dirname(file), true)
   let compromised: Error | undefined
-  const release = await lock(file, {
+  const release = await lockStorage(file, {
     realpath: false,
     stale: 120_000,
     update: 10_000,
@@ -117,7 +118,7 @@ export async function withSessionLock<T>(operation: (assertHeld: () => void) => 
 
 export async function saveSession(session: Session, beforeCommit?: () => void): Promise<void> {
   const file = sessionFile()
-  await mkdir(dirname(file), { recursive: true, mode: 0o700 })
+  storageDirectory(dirname(file), true)
   // Atomic write: a crash mid-write must not truncate the only copy of the
   // rotating refresh token — rename() replaces the file in one step.
   const tmp = `${file}.${randomUUID()}.tmp`
@@ -135,6 +136,7 @@ export function sessionPath(): string {
 }
 
 export async function forgetSession(): Promise<void> {
+  storageDirectory(dirname(sessionFile()), true)
   await unlink(sessionFile()).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
   })

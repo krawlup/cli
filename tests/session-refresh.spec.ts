@@ -17,6 +17,7 @@ const children = new Set<ChildProcess>()
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'krawlup-refresh-test-'))
   vi.stubEnv('HOME', home)
+  vi.stubEnv('USERPROFILE', home)
   vi.stubEnv('KRAWLUP_KEY', '')
   requests = []
   server = createServer(async (request, response) => {
@@ -126,4 +127,54 @@ describe('OAuth refresh across independent CLI processes', () => {
     const saved = JSON.parse(await readFile(join(home, '.krawlup', 'session.json'), 'utf8'))
     expect(saved).toMatchObject({ accessToken: 'other-access', refreshToken: 'other-refresh' })
   })
+})
+
+it('shares one lock and rotation for simultaneous requests in one CLI process', async () => {
+  vi.resetModules()
+  const credentials = await import('../src/connect/credentials.js')
+  const lock = vi.spyOn(credentials, 'withSessionLock')
+  try {
+    const { bearer, forceRefresh } = await import('../src/api/session.js')
+    const tokens = await Promise.all([bearer(),bearer(),forceRefresh().then(() => bearer()),bearer()])
+    expect(new Set(tokens)).toEqual(new Set(['rotated-access']))
+    expect(requests).toEqual(['original-refresh'])
+    expect(lock).toHaveBeenCalledOnce()
+  } finally { lock.mockRestore() }
+})
+
+it('assigns just one installation id to concurrent startup requests on first run', async () => {
+  vi.resetModules()
+  vi.stubEnv('KRAWLUP_SKIP_DEVICE_FILE','')
+  const {getDeviceId,forgetDeviceId} = await import('../src/connect/identity.js')
+  const ids = await Promise.all(Array.from({length:32}, () => getDeviceId()))
+  const saved = (await readFile(join(home,'.krawlup','device-id'),'utf8')).trim()
+  expect(new Set(ids)).toEqual(new Set([saved]))
+  await forgetDeviceId()
+  expect(await getDeviceId()).not.toBe(saved)
+})
+
+it('releases a failed in-process renewal so the next operation can retry', async () => {
+  vi.resetModules()
+  const oauth = await import('../src/api/oauth.js')
+  const failure = vi.spyOn(oauth,'refreshTokens').mockRejectedValueOnce(new Error('network failure'))
+  try {
+    const {bearer} = await import('../src/api/session.js')
+    const first = await Promise.allSettled([bearer(),bearer(),bearer()])
+    expect(first.every(r => r.status === 'rejected')).toBe(true)
+    expect(failure).toHaveBeenCalledOnce()
+    expect(await bearer()).toBe('rotated-access')
+    expect(failure).toHaveBeenCalledTimes(2)
+  } finally { failure.mockRestore() }
+})
+
+it('serializes an installation reset behind a pending first write', async () => {
+  vi.resetModules()
+  vi.stubEnv('KRAWLUP_SKIP_DEVICE_FILE','')
+  const {getDeviceId,forgetDeviceId} = await import('../src/connect/identity.js')
+  const first = getDeviceId()
+  const reset = forgetDeviceId()
+  const after = getDeviceId()
+  await reset
+  expect(await first).not.toBe(await after)
+  expect((await readFile(join(home,'.krawlup','device-id'),'utf8')).trim()).toBe(await after)
 })

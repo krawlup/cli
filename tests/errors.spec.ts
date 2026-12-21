@@ -14,7 +14,7 @@ const REAL_406 =
 describe('friendlyErrorLine', () => {
   it('maps the known gateway 406 to the diagnosable one-liner', () => {
     expect(friendlyErrorLine(new Error(REAL_406))).toBe(
-      'krawlup.com refused the API request (HTTP 406) — /subscription to retry',
+      'Agent gateway HTTP 406. Update @krawlup/cli and check your MCP proxy Accept headers.',
     )
     // Either half of the match is enough (message wording may shift).
     expect(friendlyErrorLine(new Error('Not Acceptable'))).toContain('HTTP 406')
@@ -50,4 +50,35 @@ describe('friendlyErrorLine', () => {
     expect(friendlyErrorLine(new Error(''))).toBe('the request failed')
     expect(friendlyErrorLine(new Error('\n\n'))).toBe('the request failed')
   })
+})
+
+it('summarizes the live HTTP 429 response without printing the transport body', () => {
+  expect(friendlyErrorLine(new Error('Error POSTing: {"statusCode": 429, "url":"private"}'))).toBe('Too many requests (HTTP 429). Wait a minute, then try again.')
+})
+
+it.each([500,502,503,504,521,524])('preserves HTTP %i without exposing gateway response text',code=>{
+  const error=Object.assign(new Error('Streamable HTTP error: <!DOCTYPE HTML> <body>406 private</body>'),{code})
+  expect(friendlyErrorLine(error)).toBe('Agent gateway HTTP '+code+'. Check the service or proxy.')
+})
+
+it('summarizes unexpected gateway pages without confusing body text with a 406',()=>{
+  const finding='No canonical tag in <head> for this page.'
+  expect(friendlyErrorLine(new Error(finding))).toBe(finding)
+  const page='Error POSTing to endpoint: <html lang="en"><head>406 private</head>'
+  expect(friendlyErrorLine(new Error(page))).toBe('Agent gateway returned a web page. Check your connection or proxy.')
+  for(const code of [403,406,429]){
+    const line=friendlyErrorLine(Object.assign(new Error(page),{code}))
+    expect(line).toContain('HTTP '+code)
+    expect(line).not.toContain('private')
+  }
+})
+
+it.each(['406 visitors', 'Found 406 products', 'The page uses text/event-stream'])('keeps ordinary text intact (%s)',text=>{
+  expect(friendlyErrorLine(new Error(text))).toBe(text)
+})
+it.each([301,400,403,404,409,413])('keeps HTTP %i ahead of nested gateway data',code=>{
+  const error=Object.assign(new Error('Error POSTing to endpoint: {"statusCode":429,"details":"private message 406"}'),{code})
+  const text=friendlyErrorLine(error)
+  expect(text).toContain('HTTP '+code)
+  expect(text).not.toMatch(/private|429|406/)
 })
