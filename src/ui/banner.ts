@@ -20,13 +20,25 @@ export const WORDMARK_WIDE = [
 /** Column where the orange 'up' starts (wide variant). */
 export const SPLIT_WIDE = 42
 
+// Pixel glyphs for narrow terminals. The color split follows the glyphs.
 export const WORDMARK_NARROW = [
-  '██   ██ ██████   █████  ██     ██ ██      ██    ██ ██████',
-  '██  ██  ██   ██ ██   ██ ██     ██ ██      ██    ██ ██   ██',
-  '█████   ██████  ███████ ██  █  ██ ██      ██    ██ ██████',
-  '██  ██  ██   ██ ██   ██ ██ ███ ██ ██      ██    ██ ██',
-  '██   ██ ██   ██ ██   ██  ███ ███  ███████  ██████  ██',
+  '█  █ ███  ███ █   █ █    █ █ ███',
+  '█ █  █  █ █ █ █   █ █    █ █ █ █',
+  '██   ███  ███ █ █ █ █    █ █ ███',
+  '█ █  █ █  █ █ █ █ █ █    █ █ █',
+  '█  █ █  █ █ █  █ █  ███  ███ █',
 ] as const
+export const SPLIT_NARROW = 25
 
-/** Column where the orange 'up' starts (narrow variant). */
-export const SPLIT_NARROW = 42
+export const WORDMARK_SMALL = [
+  '█ █ █▀█ ▄▀▄ █   █ █   █ █ █▀█',
+  '██▄ █▀▄ █▀█ █ █ █ █   █ █ █▀▀',
+  '▀ ▀ ▀ ▀ ▀ ▀  ▀ ▀  ▀▀▀ ▀▀▀ ▀',
+] as const
+export const SPLIT_SMALL = 22
+
+export const WORDMARK_MINI = [
+  '█▄▀█▀█▄▀▄█ █ ██ █ █▀█',
+  '█ ▀█▀▄█▀█▀▄▀▄▀█▄▀▀▀█▀▀',
+] as const
+export const SPLIT_MINI = 16

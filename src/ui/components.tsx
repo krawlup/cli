@@ -1,3 +1,5 @@
+import stringWidth from 'string-width'
+import { WideRows, windowText, cellText } from './horizontal.js'
 /** Ink building blocks — spinner, score chips, bars, tables. Pure presentational. */
 import { Box, Text, useInput } from 'ink'
 import React, { useEffect, useState } from 'react'
@@ -7,7 +9,8 @@ import { scoreColor, severityTone } from '../lib/score.js'
 import { MARKS, STATUS_COLOR } from '../checks/verdict.js'
 import type { LocalResult } from '../commands/local.js'
 
-const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const
+import { frames, reducedMotion, tickMs } from './activity.js'
+import { brand } from '../lib/brand.js'
 
 /**
  * Live terminal width (ink 6 has no dimensions hook; plain stdout works
@@ -28,12 +31,13 @@ export function useTerminalColumns(): number {
 export function Spinner({ label }: { label?: string }) {
   const [frame, setFrame] = useState(0)
   useEffect(() => {
-    const timer = setInterval(() => setFrame((f) => (f + 1) % SPINNER_FRAMES.length), 80)
+    if (reducedMotion) return
+    const timer = setInterval(() => setFrame((f) => (f + 1) % frames.length), tickMs)
     return () => clearInterval(timer)
   }, [])
   return (
-    <Text dimColor>
-      {SPINNER_FRAMES[frame]} {label ?? 'working…'}
+    <Text>
+      <Text color={brand.orange}>{reducedMotion ? '◆' : frames[frame]}</Text> {label ?? 'working…'}
     </Text>
   )
 }
@@ -41,9 +45,8 @@ export function Spinner({ label }: { label?: string }) {
 /** Pad or ellipsize a label to an exact cell count, so stacked rows share a
  *  column no matter how long the text is. */
 function fitLabel(label: string, width: number): string {
-  if (label.length === width) return label
-  if (label.length > width) return `${label.slice(0, Math.max(0, width - 1))}…`
-  return label.padEnd(width)
+  const text = cellText(label)
+  return fit(stringWidth(text) > width ? windowText(text, 0, Math.max(0, width - 1)) + '…' : text, width)
 }
 
 /** `███░░ 87` — a one-line score chip with tone color. Indented to the
@@ -82,20 +85,15 @@ export function BarList({
   const max = Math.max(1, ...entries.map((e) => e.value ?? 0))
   // One label column for the whole stack: bars must start at the same cell.
   const rows = entries.slice(0, 8)
-  const labelWidth = Math.min(28, Math.max(4, ...rows.map((e) => e.label.length)))
-  return (
-    <Box flexDirection="column">
-      {rows.map((e) => {
-        const row = barRow(e.label, e.value, max, { width, labelWidth, valueText: e.value == null ? '—' : format(e.value) })
-        return (
-          <Text key={e.label}>
-            {'  '}
-            <Text dimColor>{row.label}</Text> <Text color="cyan">{row.bar}</Text> <Text>{row.value}</Text>
-          </Text>
-        )
-      })}
-    </Box>
-  )
+  const labelWidth = Math.max(4, ...rows.map(e => stringWidth(cellText(e.label))))
+  return <WideRows rows={rows.map(entry => {
+    const row = barRow('', entry.value, max, { width, valueText: entry.value == null ? '—' : format(entry.value) })
+    return [
+      { text: fit(cellText(entry.label), labelWidth) + ' ', dim: true },
+      { text: row.bar, color: 'cyan' },
+      { text: ' ' + row.value },
+    ]
+  })} />
 }
 
 export function Spark({ values, width = 44, pad = '' }: { values: Array<number | null>; width?: number; pad?: string }) {
@@ -106,8 +104,6 @@ export function Spark({ values, width = 44, pad = '' }: { values: Array<number |
 
 export interface TableColumn {
   header: string
-  /** Upper bound for this column — content narrower than this shrinks to fit. */
-  width: number
   /** Cell value → display text. */
   get: (row: any) => string
   /** Optional per-cell color. */
@@ -116,52 +112,24 @@ export interface TableColumn {
   align?: 'left' | 'right'
 }
 
-function fit(text: string, width: number, align: 'left' | 'right' | undefined): string {
-  const clipped = text.length > width ? `${text.slice(0, Math.max(0, width - 1))}…` : text
-  return align === 'right' ? clipped.padStart(width) : clipped.padEnd(width)
+function fit(text: string, width: number, align?: 'left' | 'right'): string {
+  const pad = ' '.repeat(Math.max(0, width - stringWidth(text)))
+  return align === 'right' ? pad + text : text + pad
 }
 
-/** Fixed-width ANSI table; no wrapping. Columns shrink to their widest cell
- *  (up to the declared cap) so a sparse table never floats in dead space,
- *  and the whole grid only compresses when the terminal is narrower. */
 export function Table({ columns, rows }: { columns: TableColumn[]; rows: any[] }) {
-  const termCols = useTerminalColumns()
   if (!rows.length) return <Text dimColor>{'  '}(nothing here yet)</Text>
-  const SEP = 2
-  const widths = columns.map((c) => {
-    let widest = c.header.length
-    for (const row of rows) widest = Math.max(widest, String(c.get(row) ?? '').length)
-    return Math.min(c.width, widest)
-  })
-  const natural = widths.reduce((s, w) => s + w, 0) + SEP * (columns.length - 1)
-  if (termCols >= 20 && natural > termCols - 2) {
-    const budget = termCols - 2 - SEP * (columns.length - 1)
-    const scale = budget / widths.reduce((s, w) => s + w, 0)
-    for (let i = 0; i < widths.length; i += 1) widths[i] = Math.max(Math.min(widths[i]!, 4), Math.floor(widths[i]! * scale))
-  }
-  const headerLine = columns.map((c, i) => fit(c.header, widths[i]!, c.align)).join('  ')
-  return (
-    <Box flexDirection="column">
-      <Text bold dimColor>
-        {'  '}
-        {headerLine}
-      </Text>
-      {rows.map((row, i) => (
-        <Text key={i}>
-          {'  '}
-          {columns.map((c, j) => {
-            const color = c.color?.(row)
-            return (
-              <Text key={j} color={color}>
-                {fit(String(c.get(row) ?? ''), widths[j]!, c.align)}
-                {j < columns.length - 1 ? '  ' : ''}
-              </Text>
-            )
-          })}
-        </Text>
-      ))}
-    </Box>
-  )
+  const data = rows.map(row => columns.map(column => cellText(column.get(row))))
+  const widths = columns.map((column, i) => data.reduce((max, row) =>
+    Math.max(max, stringWidth(row[i]!)), stringWidth(column.header)))
+  const format = (value: string, i: number) =>
+    (i ? '  ' : '') + fit(value, widths[i]!, columns[i]!.align)
+  return <WideRows rows={[
+    columns.map((column, i) => ({ text: format(column.header, i), bold: true, dim: true })),
+    ...data.map((row, index) => row.map((value, i) => ({
+      text: format(value, i), color: columns[i]!.color?.(rows[index]),
+    }))),
+  ]} />
 }
 
 export function KV({ entries }: { entries: Array<[string, React.ReactNode]> }) {
@@ -170,7 +138,7 @@ export function KV({ entries }: { entries: Array<[string, React.ReactNode]> }) {
       {entries.map(([k, v], i) => (
         <Text key={i}>
           {'  '}
-          <Text dimColor>{k.padEnd(18)}</Text>
+          <Text dimColor>{fit(cellText(k), Math.max(18, stringWidth(cellText(k)) + 1))}</Text>
           {v}
         </Text>
       ))}

@@ -1,10 +1,10 @@
-/**
- * The interactive app: an always-present bottom prompt with slash commands
- * (tab completion, input history), a streamed history of rendered blocks
- * (Ink Static — frozen output above, live UI below), and the product live
- * pane. Claude Code's shape: streaming CLI, not a full-screen takeover.
- */
-import { Box, Static, Text, useApp, useInput } from 'ink'
+import { keywordArguments } from '../lib/invocation.js'
+import { previousBoundary, nextBoundary, textBeforeCursor, cellText, windowText, panStep, panHint } from './horizontal.js'
+import stringWidth from 'string-width'
+import { accountLabel } from '../api/profile.js'
+import { brand } from '../lib/brand.js'
+/** Full-screen account dashboard, command composer and live product views. */
+import { Box, Text, useApp, useInput } from 'ink'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import * as api from '../api/commands.js'
 import { runLogin, runLogout } from '../api/login.js'
@@ -15,8 +15,9 @@ import type { PublicScanState } from '../api/public-scan.js'
 import * as actions from '../actions.js'
 import type { ActionResult } from '../actions.js'
 import type { ProductStatus } from '../api/types.js'
-import { SPLIT_NARROW, SPLIT_WIDE, WORDMARK_NARROW, WORDMARK_WIDE } from './banner.js'
-import { LocalResultView, Spinner, useTerminalColumns } from './components.js'
+import { Logo, matches, ScrollBody, useSize } from './viewport.js'
+import { LocalResultView, Spinner } from './components.js'
+import { modeNames, modes, scanMenuArgs } from '../live-scans.js'
 import { LivePane } from './live-pane.js'
 import { ActionView } from './render.js'
 import { PublicScanProgress } from './public-report.js'
@@ -39,8 +40,14 @@ function commandList(cfg: ScanConfig): Array<[string, string]> {
   ['check <domain>', 'local battery — TLS, headers, mail, AI access, schema, links, OG, text (no account)'],
   ['robots <domain>', 'which AI crawlers may read the site (no account)'],
   ['mail <domain>', 'SPF / DKIM / DMARC / MX with fixes (no account)'],
+  ['ssl <domain>', 'check the certificate and expiry'],
+  ['headers <url>', 'inspect security and cache headers'],
+  ['text <url>', 'preview the text available to an AI crawler'],
+  ['schema <url>', 'check structured data'],
+  ['links <url>', 'find broken links and redirects'],
+  ['og <url> [--verify-images]', 'check social previews'],
   ['diff <url>', 'snapshot a page; next run reports the drift (no account)'],
-  ['overview [range] [sort]', 'portfolio table — range: lifetime|today|7d|30d|90d, sort: visitors|views|revenue|score|…'],
+  ['overview [range] [sort]', actions.overviewUsage.slice('overview '.length)],
   ['products', 'list your products (public + private)'],
   ['open <product>', 'open the live product pane (tabs: overview, insights, analytics, keywords, history)'],
   ['insights <product>', 'print scores, issues, first edit, fix cards'],
@@ -50,35 +57,26 @@ function commandList(cfg: ScanConfig): Array<[string, string]> {
   ['track <product> <kw…>', 'add keywords to the rank board'],
   ['untrack <product> <kw…>', 'remove keywords from the board'],
   ['history <product>', 'last 100 scans as a trend'],
-  ['scan <product>', 'trigger a full re-scan and wait for it (spends your budget)'],
-  ['add <url>', 'readiness-check + add a product'],
-  ['publish <product>', 'make a product public in the directory'],
+  ['scan <product> [mode]', 'Scan the deployed site · '+modeNames.join(', ')+' · status [id] to track a scan'],
+  ['agent', 'Open website remediation agent · /resume for saved conversations'],
+  ['init', 'Link this checkout and open the agent'],
+  ['unlink', 'Remove this checkout’s local product link'],
+  ['project', 'Show linked website and source folders'],
+  ['balance', 'View Forge credits'],
+  ['usage', 'Review Forge spending'],
+  ['add <url> [tagline]', 'check readiness and add a private product'],
+  ['publish <product>', 'request directory review'],
   ['unpublish <product>', 'make a product private'],
-  ['snippet <product>', 'show the analytics tag + excluded paths'],
+  ['snippet <exact-key>', 'analytics tag + exclusions · creates a public site token if missing'],
   ['exclude <product> <paths…>', 'replace the excluded pages board ("none" clears)'],
   ['subscription', 'plan, status and usage meters'],
   ['menu', 'reopen the startup menu'],
   ['login', 'sign in via the browser (OAuth)'],
   ['logout', 'revoke + forget this session'],
-  ['clear', 'clear the screen history'],
+  ['clear', 'clear the current result'],
+  ['exit', 'close the CLI'],
   ]
 }
-
-export interface HistoryItem {
-  id: number
-  /** Rendered-out blocks tombstone to null — see push(). */
-  element: React.ReactElement | null
-}
-
-/**
- * <Static> is index-tracked: its internal cursor follows items.length, so
- * the history array must only ever GROW or be RESET — shifting it would
- * re-render old blocks as new. The element window caps real memory:
- * entries older than ELEMENT_CAP keep their slot but release their React
- * element, and the array compacts wholesale at the hard cap.
- */
-const HISTORY_ELEMENT_CAP = 200
-const HISTORY_HARD_CAP = 1000
 
 function HelpBlock({ commands }: { commands: Array<[string, string]> }) {
   return (
@@ -98,31 +96,22 @@ function HelpBlock({ commands }: { commands: Array<[string, string]> }) {
   )
 }
 
-function Header({ subscription, error }: { subscription: any | null; error: string | null }) {
-  if (error) return <Text dimColor>  signed in · {error}</Text>
-  if (!subscription) return <Spinner label="loading your account…" />
-  const plan = subscription.plan?.name ?? '—'
-  const status = subscription.status ?? '—'
-  return (
-    <Text>
-      {'  '}
-      <Text bold>krawlup</Text>
-      <Text dimColor> · </Text>
-      <Text color={status === 'active' ? 'green' : 'yellow'}>
-        {plan} ({status})
-      </Text>
-      <Text dimColor> · /help for commands</Text>
-    </Text>
-  )
+function Header({ account, subscription }: { account: string; subscription: import('../api/types.js').SubscriptionSummary | null }) {
+  const plan = subscription?.plan?.name
+  return <Text wrap="truncate"><Text bold>{account || 'Loading account…'}</Text>
+    {plan && <Text dimColor> · {plan}</Text>}
+  </Text>
 }
 
 /** Bottom prompt: a hand-rolled line editor with slash + product completion. */
 function Prompt({
+  editing,
   onSubmit,
   productNames,
   commands,
   disabled,
 }: {
+  editing: React.RefObject<boolean>
   onSubmit: (value: string) => void
   productNames: string[]
   commands: Array<[string, string]>
@@ -132,102 +121,126 @@ function Prompt({
   const [lineHistory, setLineHistory] = useState<string[]>([])
   const [histIdx, setHistIdx] = useState<number | null>(null)
 
+  const { height, width } = useSize()
+  const [focus, setFocus] = useState(0)
+  const [picked, setPicked] = useState(false)
+  const [hidden, setHidden] = useState(false)
+  const [cursor, setCursor] = useState(0)
   const completions = React.useMemo(() => {
-    if (!value.startsWith('/')) return []
-    const body = value.slice(1)
-    const spaceAt = body.indexOf(' ')
-    if (spaceAt === -1) {
-      return commands.map(([c]) => `/${c.split(' ')[0]}`).filter((c) => c.startsWith(`/${body}`) && c !== `/${body}`)
+    if (hidden) return []
+    const [cmd, ...parts] = value.split(' ')
+    if (!parts.length) return matches(commands, value).map(({ name, hint }) => ({ label: '/' + name, hint }))
+    const usage = commands.find(([usage]) => '/' + usage.split(' ')[0] === cmd)?.[0]
+    if (!usage?.includes('<product>')) return []
+    if (cmd === '/scan' && parts.length === 2 && parts[0]) {
+      const prefix = parts[1]!.toLowerCase()
+      const base = cmd+' '+parts[0]+' '
+      return [
+        {label:base+'status',hint:'Track latest scan · no allowance used'},
+        ...modeNames.map(mode=>({label:base+mode,hint:modes[mode]})),
+      ].filter(item=>item.label.slice(base.length).startsWith(prefix))
     }
-    // past the command word: complete the argument with a product name
-    const last = body.slice(spaceAt + 1)
-    if (!last) return []
-    const stem = value.slice(0, value.length - last.length)
-    const match = productNames.find((p) => p.toLowerCase().startsWith(last.toLowerCase()))
-    return match ? [stem + match] : []
-  }, [value, productNames, commands])
-
+    const query = parts.join(' ').toLowerCase()
+    return productNames.filter(name => name.toLowerCase().startsWith(query))
+      .map(name => ({ label: cmd + ' ' + name, hint: 'Product' }))
+  }, [value, productNames, commands, hidden])
+  const active = Math.min(focus, completions.length - 1)
+  const count = Math.max(1, Math.min(7, height - 10))
+  const start = Math.max(0, active - count + 1)
+  function update(next: string, position = next.length) {
+    setFocus(0)
+    setPicked(false)
+    setHidden(false)
+    setCursor(position)
+    editing.current = !!next
+    setValue(next)
+  }
   useInput(
     (input, key) => {
+      if (key.escape) { if (!value) onSubmit('/menu'); else setHidden(true); return }
+      if (!value && input === '?') { onSubmit('/help'); return }
+      if (completions.length && (key.upArrow || key.downArrow)) {
+        setPicked(true)
+        setFocus(Math.max(0, Math.min(active + (key.upArrow ? -1 : 1), completions.length - 1)))
+        return
+      }
+      const candidate = completions[active]
+      const command = candidate && !value.includes(' ') && commands.find(([usage]) => '/' + usage.split(' ')[0] === candidate.label)
+      const needsArgument = command && command[0].includes('<')
+      if (candidate && (key.tab || (key.return && command && (needsArgument || (!picked && candidate.label !== value))))) {
+        update(candidate.label + ' ')
+        return
+      }
       if (key.return) {
-        const v = value.trim()
-        if (v) setLineHistory((h) => [v, ...h].slice(0, 100))
+        const v = (candidate && picked ? candidate.label : value).trim()
+        if (v) setLineHistory(h => [v, ...h].slice(0, 100))
         setHistIdx(null)
-        setValue('')
-        onSubmit(v)
+        update('')
+        onSubmit(v || '/menu')
         return
       }
-      if (key.tab) {
-        if (completions.length === 1) setValue(`${completions[0]} `)
-        else if (completions.length > 1) {
-          let prefix = completions[0]!
-          for (const c of completions) {
-            while (!c.startsWith(prefix)) prefix = prefix.slice(0, -1)
-          }
-          setValue(prefix)
-        }
-        return
-      }
+      if (key.shift && (key.leftArrow || key.rightArrow)) return
+      if (key.leftArrow) { setCursor(previousBoundary(value, cursor)); return }
+      if (key.rightArrow) { setCursor(nextBoundary(value, cursor)); return }
       if (key.upArrow) {
         if (!lineHistory.length) return
         const next = histIdx == null ? 0 : Math.min(histIdx + 1, lineHistory.length - 1)
         setHistIdx(next)
-        setValue(lineHistory[next] ?? '')
+        update(lineHistory[next] ?? '')
         return
       }
       if (key.downArrow) {
         if (histIdx == null) return
         const next = histIdx - 1
         setHistIdx(next < 0 ? null : next)
-        setValue(next < 0 ? '' : lineHistory[next] ?? '')
+        update(next < 0 ? '' : lineHistory[next] ?? '')
         return
       }
       if (key.backspace || key.delete) {
-        setValue((v) => v.slice(0, -1))
+        const from = key.backspace ? previousBoundary(value, cursor) : cursor
+        update(value.slice(0, from) + value.slice(key.backspace ? cursor : nextBoundary(value, cursor)), from)
         return
       }
-      if (key.ctrl || key.meta || key.escape || key.pageUp || key.pageDown || key.return) return
-      if (input) setValue((v) => v + input)
+      if (key.ctrl || key.meta || key.tab || key.pageUp || key.pageDown) return
+      const pasted = cellText(input)
+      if (pasted) update(value.slice(0, cursor) + pasted + value.slice(cursor), cursor + pasted.length)
     },
     { isActive: !disabled },
   )
-
   return (
     <Box flexDirection="column">
-      {completions.length > 1 ? (
-        <Box flexDirection="column">
-          {completions.slice(0, 6).map((c) => (
-            <Text key={c} dimColor>
-              {'  '}
-              {c}
-            </Text>
-          ))}
-        </Box>
-      ) : null}
-      <Text>
-        {'  '}
-        <Text color="cyan" bold>
-          {'> '}
-        </Text>
-        {value}
-        <Text inverse> </Text>
+      <Text wrap="truncate"><Text color={brand.orange} bold>❯ </Text>
+        {textBeforeCursor(value, cursor, Math.max(1, width - 5))}
+        <Text color={brand.orange}>▏</Text>{value.slice(cursor)}
+        {!value && <Text dimColor>Enter Menu · / Commands</Text>}
       </Text>
+      {completions.slice(start, start + count).map((item, index) => (
+        <Text key={item.label} wrap="truncate">
+          <Text color={brand.orange}>{index + start === active ? '❯ ' : '  '}</Text>
+          <Text bold={index + start === active}>{item.label.padEnd(width < 50 ? item.label.length + 1 : 17)}</Text>
+          <Text dimColor>{item.hint}</Text>
+        </Text>
+      ))}
     </Box>
   )
 }
 
 interface PendingConfirm {
   label: string
-  run: () => Promise<void>
+  command: string
 }
 
-export function App(): React.ReactElement {
+export function App({launch}: {launch: (args: string[])=>void}): React.ReactElement {
+  const dims = useSize()
   const { exit } = useApp()
-  const [history, setHistory] = useState<HistoryItem[]>([])
-  const idRef = useRef(1)
+  const editing = useRef(false)
+  const [page, showPage] = useState<React.ReactElement | null>(null)
+  const [pageId, setPageId] = useState(0)
   /** Synchronous double-fire guard — React state flips land a render too late. */
   const busyRef = useRef(false)
   const scanAbortRef = useRef<AbortController | null>(null)
+  const [loginRevision, setLoginRevision] = useState(0)
+  const [account, setAccount] = useState('')
   const [sessionApi, setSessionApi] = useState<string | null>(getSession()?.api ?? null)
   const [loginError, setLoginError] = useState<string | null>(null)
   const [loginUrl, setLoginUrl] = useState<string | null>(null)
@@ -245,34 +258,21 @@ export function App(): React.ReactElement {
   // points — one flow, three doors.
   const [publicScan, setPublicScan] = useState<PublicScanState | null>(null)
   const [askDomain, setAskDomain] = useState(false)
-  // The signed-out shell has no history pane, so its Help entry renders the
-  // command list inline (with a back pick) instead of pushing to history.
   const [signedOutHelp, setSignedOutHelp] = useState(false)
   const [preauthResult, setPreauthResult] = useState<ActionResult | null>(null)
 
-  const push = useCallback((element: React.ReactElement) => {
-    setHistory((h) => {
-      const next = [...h, { id: idRef.current++, element }]
-      if (next.length > HISTORY_HARD_CAP) return next.slice(-HISTORY_ELEMENT_CAP)
-      if (next.length > HISTORY_ELEMENT_CAP) {
-        const cut = next.length - HISTORY_ELEMENT_CAP
-        return next.map((it, i) => (i < cut ? { id: it.id, element: null } : it))
-      }
-      return next
-    })
-  }, [])
-  const pushResult = useCallback((result: ActionResult) => push(<ActionView result={result} />), [push])
+  const pushResult = useCallback((result: ActionResult) => showPage(<ActionView result={result} />), [showPage])
   const pushError = useCallback(
     (e: unknown) => {
       // One bounded line — transport errors carry multi-line JSON-RPC blobs
-      // that would otherwise be dumped verbatim into the history.
-      push(
+      // that would otherwise be dumped verbatim into the result.
+      showPage(
         <Text color="red">
           {'  '}✗ {friendlyErrorLine(e)}
         </Text>,
       )
     },
-    [push],
+    [showPage],
   )
 
   /**
@@ -284,6 +284,8 @@ export function App(): React.ReactElement {
   const dispatch = useCallback((fn: () => Promise<void>) => {
     if (busyRef.current) return
     busyRef.current = true
+    showPage(null)
+    setPageId(id => id + 1)
     void fn()
       .catch(() => {})
       .finally(() => {
@@ -304,10 +306,23 @@ export function App(): React.ReactElement {
     void refreshScanConfig()
   }, [])
 
+  const expireSession = useCallback(() => {
+    setSessionApi(null)
+    setAccount('')
+    setSubscription(null)
+    setProductNames([])
+    setPane(null)
+    setConfirm(null)
+    showPage(null)
+    setShowWelcome(true)
+    setLoginError('session expired — sign in again')
+  }, [showPage])
+
   // Boot: subscription header + product names for completion.
   useEffect(() => {
     if (!sessionApi) return
     let alive = true
+    void accountLabel().then(name => { if (alive) setAccount(name) })
     void (async () => {
       try {
         const sub = await api.fetchSubscription()
@@ -319,14 +334,7 @@ export function App(): React.ReactElement {
           // server-side): never show the tool menu against it — every pick
           // would just fail back here. Drop straight to sign-in with the
           // reason, same as a mid-session 401.
-          setSessionApi(null)
-          setSubscription(null)
-          setProductNames([])
-          setPane(null)
-          setConfirm(null)
-          setHistory([])
-          setShowWelcome(true)
-          setLoginError('session expired — sign in again')
+          expireSession()
           return
         }
         setSubError(friendlyErrorLine(e))
@@ -334,20 +342,20 @@ export function App(): React.ReactElement {
       try {
         const statuses = await api.fetchProductStatuses()
         if (alive) setProductNames(statuses.map((p) => p.title || p.productKey))
-      } catch {
-        /* completion stays empty — non-fatal */
+      } catch (e) {
+        if (alive && e instanceof ReLoginRequired) expireSession()
       }
     })()
     return () => {
       alive = false
     }
-  }, [sessionApi])
+  }, [sessionApi, loginRevision, expireSession])
 
   /**
    * The free site-report flow (device-keyed, no login). Runs through the
    * same dispatch double-fire guard as everything else; the scan lives in
    * the LIVE area (`publicScan`), the finished report goes where the
-   * caller wants — the scrollback history, or preauth's inline result.
+   * caller wants — the current result, or preauth's inline result.
    */
   const pushFreeScan = useCallback(
     async (domain: string, preauth: boolean = false) => {
@@ -394,7 +402,7 @@ export function App(): React.ReactElement {
         setPublicScan(null)
       }
     },
-    [push, pushResult, pushError],
+    [showPage, pushResult, pushError],
   )
 
   const startLogin = useCallback(async () => {
@@ -405,7 +413,7 @@ export function App(): React.ReactElement {
         onUrl: (url, opened) => {
           setLoginUrl(url)
           setLoginOpened(opened)
-          push(
+          showPage(
             <Text dimColor>
               {'  '}
               {opened ? 'opening your browser — if it did not, sign in here: ' : 'sign in here: '}
@@ -414,9 +422,16 @@ export function App(): React.ReactElement {
           )
         },
       })
+      setLoginRevision(value => value + 1)
+      setSubError(null)
+      setAccount('')
+      setSubscription(null)
+      showPage(null)
+      setProductNames([])
+      setShowWelcome(true)
       setSessionApi(out.api)
       setLoginUrl(null)
-      push(
+      showPage(
         <Text color="green">
           {'  '}✓ signed in
         </Text>,
@@ -427,69 +442,93 @@ export function App(): React.ReactElement {
     } finally {
       setLoggingIn(false)
     }
-  }, [push, pushError])
+  }, [showPage, pushError])
 
-  /** Resolve the `<product>` argument or push a usage error. Product
-   *  titles may contain spaces, so the joined args get a try too. */
+  /** Resolve the complete product title or key, excluding a trailing analytics range. */
   const resolveOrUsage = useCallback(
     async (cmd: string, args: string[]): Promise<ProductStatus | null> => {
-      const q = args[0] ?? ''
+      const {query:q} = actions.parseProductRead(cmd,args)
       if (!q) {
-        push(
+        showPage(
           <Text dimColor>
             {'  '}usage: /{cmd} &lt;product&gt;
           </Text>,
         )
         return null
       }
-      const product = (await actions.resolveProduct(q)) ?? (args.length > 1 ? await actions.resolveProduct(args.join(' ')) : null)
+      const product = await actions.resolveReportTarget(cmd, q)
       if (!product) {
-        push(<Text color="red">{'  '}✗ no product matches "{q}" — /products lists them</Text>)
+        showPage(<Text color="red">{'  '}✗ no product matches "{q}" — /products lists them</Text>)
       }
       return product
     },
-    [push],
+    [showPage],
   )
 
   const runCommand = useCallback(
-    async (raw: string) => {
+    async (raw: string, confirmed = false) => {
       const line = raw.trim()
       if (!line) return
       if (!line.startsWith('/')) {
-        push(<Text dimColor>{'  '}commands start with / — try /help</Text>)
+        showPage(<Text dimColor>{'  '}commands start with / — try /help</Text>)
         return
       }
       const parts = line.slice(1).split(/\s+/)
       const cmd = parts[0]!.toLowerCase()
-      const args = parts.slice(1)
+      let args = parts.slice(1)
+      if (['add','track','untrack','research','publish','unpublish'].includes(cmd)) {
+        try { args = keywordArguments(line.slice(1+cmd.length)) }
+        catch (error) { showPage(<Text>{(error as Error).message}</Text>); return }
+      }
+      if (['add', 'logout', 'login', 'report'].includes(cmd) && (args.includes('--help') || args.includes('-h'))) {
+        const help = commands.find(([usage]) => usage.split(' ')[0] === cmd)
+        if (help) { showPage(<HelpBlock commands={[help]} />); return }
+      }
+      if (['add','agent','project','init','unlink','usage','balance','scan','publish','unpublish','exclude','track','untrack','research'].includes(cmd)) {
+        if (args.some(arg => arg.startsWith("-"))) { showPage(<Text>Use positional arguments here. Run flags from your shell.</Text>); return }
+        const target = cmd === 'scan' ? scanMenuArgs(args) : [cmd,...args]
+        if (!target) {
+          showPage(<Text>Use /scan website [mode] to scan the deployed site or /scan website status [id] to track an existing scan.</Text>)
+          return
+        }
+        launch(target)
+        exit()
+        return
+      }
 
       setBusy(`running /${cmd}…`)
       try {
         switch (cmd) {
           case 'help':
-            push(<HelpBlock commands={commands} />)
+            showPage(<HelpBlock commands={commands} />)
             break
+          case 'exit': exit(); break
           case 'menu':
             // Reopen the startup menu — every dismissal is reversible.
             setShowWelcome(true)
             break
           case 'clear':
-            setHistory([])
+            showPage(null)
             break
           case 'login':
             await startLogin()
             break
           case 'logout':
+            if (args.length) { showPage(<Text>Use /logout without arguments.</Text>); break }
+            if (!confirmed) {
+              setConfirm({label: 'Sign out of krawlup on this device?', command: line})
+              break
+            }
             await runLogout()
             setSessionApi(null)
             setSubscription(null)
             setProductNames([])
-            push(<Text>{'  '}signed out</Text>)
+            showPage(<Text>{'  '}signed out</Text>)
             break
           case 'report': {
             const domain = args[0] ? normalizeDomainArg(args[0]) : null
             if (!domain) {
-              push(<Text dimColor>{'  '}usage: /report example.com</Text>)
+              showPage(<Text dimColor>{'  '}usage: /report example.com</Text>)
               break
             }
             await pushFreeScan(domain)
@@ -510,15 +549,15 @@ export function App(): React.ReactElement {
             // they are ignored rather than answered with a usage error.
             const localArgs = args.filter((a) => a !== '--md' && a !== '--json')
             if (localArgs.includes('--help') || localArgs.includes('-h')) {
-              push(<Text dimColor>{localUsage(cmd)}</Text>)
+              showPage(<Text dimColor>{localUsage(cmd)}</Text>)
               break
             }
             try {
               const result = await runLocalCommand(cmd, localArgs)
-              push(<LocalResultView result={result} />)
+              showPage(<LocalResultView result={result} />)
             } catch (e) {
               if (e instanceof UsageError) {
-                push(<Text dimColor>{e.message}</Text>)
+                showPage(<Text dimColor>{e.message}</Text>)
               } else {
                 throw e
               }
@@ -553,7 +592,7 @@ export function App(): React.ReactElement {
             break
           }
           case 'analytics': {
-            const range = (['today', '7d', '30d'] as const).find((r) => args.includes(r)) ?? '7d'
+            const {range} = actions.parseProductRead(cmd,args)
             const product = await resolveOrUsage(cmd, args)
             if (product) pushResult(await actions.analyticsAction(product, range))
             break
@@ -573,140 +612,27 @@ export function App(): React.ReactElement {
             if (product) pushResult(await actions.snippetAction(product))
             break
           }
-          case 'scan': {
-            const product = await resolveOrUsage(cmd, args)
-            if (!product) break
-            const abort = new AbortController()
-            scanAbortRef.current = abort
-            try {
-              const started = await actions.scanAction(
-                product,
-                // Poll progress rides the busy label — pushing a history
-                // block every 5s would flood <Static> (≈150 blocks per wait).
-                (update) =>
-                  setBusy(update.pending ? 'scan running — polling every 5s (esc stops waiting)…' : 'scan finished — reading insights…'),
-                { signal: abort.signal },
-              )
-              if (abort.signal.aborted) {
-                push(
-                  <Text dimColor>
-                    {'  '}stopped waiting — the scan keeps running server-side; check /history {product.productKey} in a minute.
-                  </Text>,
-                )
-              } else if (started.kind === 'scan-started') {
-                try {
-                  pushResult(await actions.insightsAction(product))
-                } catch {
-                  /* the fresh insights may not be readable yet — the started block already tells the story */
-                }
-              }
-              // The scan spent budget — the header's plan/usage line re-reads.
-              api.fetchSubscription().then(setSubscription).catch(() => {
-                invalidate('subscription')
-                setSubError('could not refresh the plan/usage header')
-              })
-            } finally {
-              scanAbortRef.current = null
-            }
-            break
-          }
-          case 'research': {
-            const product = await resolveOrUsage(cmd, args)
-            if (!product) break
-            setConfirm({
-              label: `keyword research for ${product.productKey} spends one of your monthly runs`,
-              run: async () => {
-                setBusy('running keyword research…')
-                try {
-                  pushResult(await actions.researchAction(product, args[1]))
-                } catch (e) {
-                  pushError(e)
-                } finally {
-                  setBusy(null)
-                }
-              },
-            })
-            break
-          }
-          case 'track':
-          case 'untrack': {
-            const kws = args.slice(1).filter((k) => k && k !== 'none')
-            if (!args[0] || !kws.length) {
-              push(
-                <Text dimColor>
-                  {'  '}usage: /{cmd} &lt;product&gt; &lt;keyword…&gt;
-                </Text>,
-              )
-              break
-            }
-            const product = await actions.resolveProduct(args[0]!)
-            if (!product) {
-              push(<Text color="red">{'  '}✗ no product matches "{args[0]}"</Text>)
-              break
-            }
-            pushResult(await actions.trackAction(product, kws, cmd === 'untrack'))
-            break
-          }
-          case 'add': {
-            const url = args[0] ?? ''
-            if (!url) {
-              push(<Text dimColor>{'  '}usage: /add &lt;url&gt;</Text>)
-              break
-            }
-            pushResult(await actions.addAction(url))
-            break
-          }
-          case 'publish':
-          case 'unpublish': {
-            const product = await resolveOrUsage(cmd, args)
-            if (product) pushResult(await actions.visibilityAction(product, cmd === 'publish'))
-            break
-          }
-          case 'exclude': {
-            const rawPaths = args.slice(1)
-            if (!args[0] || !rawPaths.length) {
-              push(<Text dimColor>{'  '}usage: /exclude &lt;product&gt; /path1 /path2… (or "none" to clear)</Text>)
-              break
-            }
-            const product = await actions.resolveProduct(args[0]!)
-            if (!product) {
-              push(<Text color="red">{'  '}✗ no product matches "{args[0]}"</Text>)
-              break
-            }
-            const paths = rawPaths[0] === 'none' ? [] : rawPaths.map((p) => (p.startsWith('/') ? p : `/${p}`))
-            pushResult(await actions.excludeAction(product, paths))
-            break
-          }
           default:
-            push(<Text color="red">{`  ✗ unknown command /${cmd} — /help lists them`}</Text>)
+            showPage(<Text color="red">{`  ✗ unknown command /${cmd} — /help lists them`}</Text>)
         }
       } catch (e) {
         if (e instanceof ReLoginRequired) {
-          // Back to the sign-in screen with everything authed wiped — the
-          // history would otherwise re-appear verbatim after re-login.
-          setSessionApi(null)
-          setSubscription(null)
-          setProductNames([])
-          setPane(null)
-          setConfirm(null)
-          setHistory([])
-          setShowWelcome(true)
-          setLoginError(e.message)
+          expireSession()
+          return
         }
         pushError(e)
       } finally {
         setBusy(null)
       }
     },
-    [push, pushResult, pushError, startLogin, pushFreeScan, resolveOrUsage],
+    [showPage, pushResult, pushError, startLogin, pushFreeScan, resolveOrUsage, launch, exit, expireSession],
   )
 
   if (!sessionApi) {
     return (
-      <Box flexDirection="column" paddingBottom={1}>
-        <Wordmark />
-        {/* Wordmark already owns its bottom gap — one blank line, not two. */}
-        <Box flexDirection="column">
+      <Box flexDirection="column" height={Math.max(1, dims.height - 1)} overflow="hidden">
+        <Logo {...dims} />
+        <ScrollBody>
           {loginUrl ? (
             <>
               <Text>{'  '}{loginOpened ? 'opening your browser to sign in…' : 'sign in with this link:'}</Text>
@@ -725,16 +651,16 @@ export function App(): React.ReactElement {
                         setAskDomain(false)
                         dispatch(() => pushFreeScan(domain, true))
                       }}
-                      onCancel={() => setAskDomain(false)}
+                      onCancel={() => { setAskDomain(false); setShowWelcome(true) }}
                     />
                   </Box>
                 </>
               ) : (
                 <>
-                  <Box flexDirection="column">
+                  {dims.height >= 17 && <Box flexDirection="column">
                     <Text dimColor>{'  '}Sign in once in your browser — read, scans and listing management.</Text>
                     <Text dimColor>{'  '}Or run a free site report right now, no account:</Text>
-                  </Box>
+                  </Box>}
                   {loggingIn ? <Spinner label="waiting for the browser consent…" /> : null}
                   {/* While a scan is live the menu steps aside: every option
                       except Exit would be dispatch-guarded anyway, and Exit
@@ -803,75 +729,61 @@ export function App(): React.ReactElement {
               ) : null}
             </Box>
           ) : null}
-        </Box>
+        </ScrollBody>
+        {dims.height > 5 && <Text dimColor wrap="truncate">PgUp/PgDn Scroll · Ctrl+C Exit</Text>}
       </Box>
     )
   }
 
   return (
-    <Box flexDirection="column">
-      {/* One blank line between rendered blocks — every command result gets
-          the same breathing room regardless of what it contains. */}
-      <Static items={history}>{(item) => <Box key={item.id} marginBottom={1}>{item.element}</Box>}</Static>
+    <Box flexDirection="column" height={Math.max(1, dims.height - 1)} overflow="hidden">
+      <Logo width={dims.width} height={pane && dims.height < 22 ? Math.min(dims.height, 10) : dims.height} />
+      {dims.height >= (pane ? 10 : 7) && <Box flexShrink={0}><Header account={account} subscription={subscription} /></Box>}
+      {!pane && !showWelcome && !askDomain && <ScrollBody key={pageId} editing={editing}>{page}</ScrollBody>}
       {askDomain && !busy && !confirm ? (
         <Box flexDirection="column" marginTop={1}>
           <DomainInput
             onSubmit={(domain) => dispatch(() => pushFreeScan(domain))}
-            onCancel={() => setAskDomain(false)}
+            onCancel={() => { setAskDomain(false); setShowWelcome(true) }}
           />
         </Box>
       ) : null}
       {pane ? (
         <LivePane
+          onExpired={expireSession}
           product={pane}
-          onClose={() => setPane(null)}
+          onClose={() => { setPane(null); setShowWelcome(true) }}
           onScan={(productKey) => {
-            // `r` in the pane must not spend budget without a confirm.
             setPane(null)
-            setConfirm({
-              label: `rescan ${productKey} now? It spends one of your full-analysis runs`,
-              run: async () => {
-                await runCommand(`/scan ${productKey}`)
-              },
-            })
+            void runCommand('/scan '+productKey)
           }}
         />
       ) : showWelcome ? (
         <Box flexDirection="column">
-          <Wordmark />
+
           <WelcomeScreen
             onCommand={(cmd) => {
               setShowWelcome(false)
               if (cmd === 'free-report') setAskDomain(true)
-              else if (cmd.startsWith('/scan ')) {
-                // A menu-picked scan asks first — same gate as the pane's
-                // rescan key. A typed '/scan <product>' is deliberate by
-                // construction; a one-key menu pick is not.
-                setConfirm({
-                  label: `rescan ${cmd.slice('/scan '.length)} now? It spends one of your full-analysis runs`,
-                  run: async () => {
-                    await runCommand(cmd)
-                  },
-                })
-              } else dispatch(() => runCommand(cmd))
+              else dispatch(() => runCommand(cmd))
             }}
             onSkip={() => {
               setShowWelcome(false)
               // Landing at the bare prompt orients itself — no guessing the
               // slash convention after stepping out of the menu.
-              push(<Text dimColor>{'  '}commands start with / — try /help</Text>)
+              showPage(<Text dimColor>{'  '}commands start with / — try /help</Text>)
             }}
           />
         </Box>
       ) : (
-        <Box flexDirection="column">
-          <Header subscription={subscription} error={subError} />
+        <Box flexDirection="column" flexShrink={0}>
+          {subError && <Text dimColor wrap="truncate">{subError}</Text>}
           {confirm ? (
             <Box marginTop={1}>
               <ConfirmWrapper
                 confirm={confirm}
                 onCancel={() => setConfirm(null)}
-                onConfirm={() => dispatch(() => confirm.run())}
+                onConfirm={() => dispatch(() => runCommand(confirm.command, true))}
               />
             </Box>
           ) : null}
@@ -889,7 +801,7 @@ export function App(): React.ReactElement {
             </Box>
           ) : null}
           <Box marginTop={1}>
-            <Prompt onSubmit={(v) => dispatch(() => runCommand(v))} productNames={productNames} commands={commands} disabled={!!busy || !!confirm || askDomain} />
+            <Prompt editing={editing} onSubmit={(v) => dispatch(() => runCommand(v))} productNames={productNames} commands={commands} disabled={!!busy || !!confirm || askDomain} />
           </Box>
         </Box>
       )}
@@ -905,41 +817,19 @@ function BusyEscape({ onAbort }: { onAbort: () => void }) {
   return null
 }
 
-/** The brand wordmark as readable ASCII block art (see banner.ts) — blue
- *  'krawl', orange 'up', split at the whitespace gap between them. */
-function Wordmark() {
-  const cols = useTerminalColumns()
-  const wide = cols >= 100
-  const lines = wide ? WORDMARK_WIDE : WORDMARK_NARROW
-  const split = wide ? SPLIT_WIDE : SPLIT_NARROW
-  return (
-    <Box flexDirection="column" marginLeft={2} marginBottom={1}>
-      {lines.map((line, i) => {
-        const left = line.slice(0, split)
-        const right = line.slice(split)
-        return (
-          <Text key={i}>
-            {left ? <Text color="#2b7ff2">{left}</Text> : null}
-            {right ? <Text color="#f47c20">{right}</Text> : null}
-          </Text>
-        )
-      })}
-    </Box>
-  )
-}
-
 export interface SelectItem {
   label: string
   hint?: string
   value: string
 }
 
-/** Arrow-key + number-key menu; enter picks, esc leaves. */
+/** Arrow-key menu with Enter or Space to select and Escape to leave. */
 function SelectMenu({
   items,
   onSelect,
   onEscape,
   escapeHint,
+  requireEnter = false,
   active = true,
 }: {
   items: SelectItem[]
@@ -948,51 +838,51 @@ function SelectMenu({
   /** Footer wording for the escape handler — must match what esc actually
    *  does here ('esc back' when it returns, 'esc skip' when it dismisses). */
   escapeHint?: string
+  requireEnter?: boolean
   active?: boolean
 }) {
   const [idx, setIdx] = useState(0)
+  useEffect(() => setIdx(i => Math.max(0, Math.min(i, items.length - 1))), [items.length])
+  const [left, setLeft] = useState(0)
+  const dims = useSize()
+  const space = Math.max(1, dims.width - 4)
+  const labelW = Math.max(...items.map(item => stringWidth(item.label)), 0)
+  const labels = items.map(item => cellText(item.label) + (item.hint
+    ? ' '.repeat(2 + labelW - stringWidth(item.label)) + cellText(item.hint) : ''))
+  const maximum = Math.max(0, ...labels.map(label => stringWidth(label) - space))
+  useEffect(() => setLeft(old => Math.min(old, maximum)), [maximum])
   useInput(
     (input, key) => {
-      if (key.upArrow) setIdx((i) => (i + items.length - 1) % items.length)
+      if (!items.length) { if (key.escape) onEscape?.(); return }
+      if (key.upArrow || key.downArrow) setLeft(0)
+      if (key.leftArrow || key.rightArrow) {
+        setLeft(old => Math.min(maximum, Math.max(0, old + (key.leftArrow ? -1 : 1) * panStep(space))))
+      } else if (key.upArrow) setIdx((i) => (i + items.length - 1) % items.length)
       else if (key.downArrow) setIdx((i) => (i + 1) % items.length)
-      else if (key.return) {
+      else if (requireEnter ? key.return && !key.shift && !key.meta && !key.ctrl : key.return || input === ' ') {
         const item = items[idx]
         if (item) onSelect(item)
       } else if (key.escape) {
         onEscape?.()
-      } else if (input.length === 1 && input >= '1' && input <= '9') {
-        // length guard: ink can deliver a multi-char chunk (fast typing /
-        // paste) and a lexicographic '12' <= '9' would pick item 11.
-        const n = Number(input) - 1
-        if (n < items.length) {
-          const item = items[n]
-          if (item) onSelect(item)
-        }
       }
     },
     { isActive: active },
   )
-  // Hints line up in one column — a ragged hint edge is what makes a menu
-  // read as a wall of text rather than a list of options.
-  const labelW = Math.max(...items.map((item) => item.label.length), 0)
+  const capacity = Math.max(1, dims.height - (dims.height >= 26 ? 14 : 9) - Number(maximum > 0))
+  const first = Math.max(0, idx - capacity + 1)
   return (
     <Box flexDirection="column">
-      {items.map((item, i) => (
-        <Text key={item.value}>
+      {items.slice(first, first + capacity).map((item, i) => (
+        <Text key={item.value} wrap="truncate">
           {'  '}
-          {i === idx ? <Text color="cyan" bold>❯ </Text> : '  '}
-          {item.hint ? (
-            <Text bold={i === idx}>{item.label.padEnd(labelW)}</Text>
-          ) : i === idx ? (
-            <Text bold>{item.label}</Text>
-          ) : (
-            <Text>{item.label}</Text>
-          )}
-          {item.hint ? <Text dimColor>  {item.hint}</Text> : null}
+          {i + first === idx ? <Text color={brand.orange} bold>❯ </Text> : '  '}
+          <Text bold={i + first === idx}>{windowText(labels[first + i]!, Math.min(left,
+            Math.max(0, stringWidth(labels[first + i]!) - space)), space)}</Text>
         </Text>
       ))}
+      {maximum > 0 && <Text color="cyan" wrap="truncate">{panHint(dims.width, left, maximum)}</Text>}
       <Box marginTop={1}>
-        <Text dimColor>{'  '}↑↓ move · enter select · 1-{Math.min(9, items.length)} quick-pick{onEscape ? ` · ${escapeHint ?? 'esc back'}` : ''}</Text>
+        <Text dimColor wrap="truncate">{'  '}↑↓ move · {requireEnter ? 'Enter select' : 'Enter / Space select'}{onEscape ? ` · ${escapeHint ?? 'esc back'}` : ''}</Text>
       </Box>
     </Box>
   )
@@ -1058,10 +948,10 @@ function WelcomeScreen({
     }
     return (
       <Box flexDirection="column">
-        <Text bold>{'  '}{pickCmd.slice(1)} which product?</Text>
+        <Text bold>{'  '}{pickCmd === '/scan status' ? 'Track the latest scan for' : pickCmd.slice(1)} which product?</Text>
         <Box marginTop={1}>
           <SelectMenu
-            items={statuses.map((p) => ({ label: p.title || p.productKey, hint: p.productKey, value: `${pickCmd} ${p.productKey}` }))}
+            items={statuses.map((p) => ({ label: p.title || p.productKey, hint: p.productKey, value: pickCmd === '/scan status' ? '/scan '+p.productKey+' status' : pickCmd+' '+p.productKey }))}
             onSelect={(item) => onCommand(item.value)}
             onEscape={() => setMode('menu')}
           />
@@ -1073,15 +963,20 @@ function WelcomeScreen({
   return (
     <SelectMenu
       items={[
+        { label: 'Link checkout and open agent', hint: '/init', value: '/init' },
         { label: 'Free site report', hint: 'any website — unlimited for beta testers', value: 'free-report' },
         { label: 'Portfolio overview', hint: '/overview', value: '/overview' },
         { label: 'Products', hint: '/products', value: '/products' },
         { label: 'Open a product…', value: 'pick:/open' },
-        { label: 'Scan a product…', value: 'pick:/scan' },
+        { label: 'Website remediation agent', hint: '/agent · /resume inside', value: '/agent' },
+        { label: 'Forge credits', hint: '/balance', value: '/balance' },
+        { label: 'Scan deployed website…', value: 'pick:/scan' },
+        { label: 'Track latest scan…', hint: 'No allowance used', value: 'pick:/scan status' },
         { label: 'Analytics…', value: 'pick:/analytics' },
         { label: 'Subscription & usage', hint: '/subscription', value: '/subscription' },
         { label: 'Help', hint: '/help', value: '/help' },
         { label: 'Sign out', hint: '/logout', value: '/logout' },
+        { label: 'Exit', hint: 'Ctrl+C', value: '/exit' },
       ]}
       onSelect={(item) => {
         if (item.value.startsWith('pick:')) {
@@ -1103,6 +998,7 @@ function WelcomeScreen({
  */
 function DomainInput({ onSubmit, onCancel }: { onSubmit: (domain: string) => void; onCancel?: () => void }) {
   const [value, setValue] = useState('')
+  const { width } = useSize()
   // Server-owned allowance: the footer must not promise a number the reserve
   // pipeline would refuse.
   const scanCfg = useScanConfig()
@@ -1118,11 +1014,11 @@ function DomainInput({ onSubmit, onCancel }: { onSubmit: (domain: string) => voi
         return
       }
       if (key.backspace || key.delete) {
-        setValue((v) => v.slice(0, -1))
+        setValue((v) => v.slice(0, previousBoundary(v, v.length)))
         return
       }
       if (key.ctrl || key.meta || key.escape || key.pageUp || key.pageDown || key.return) return
-      if (input) setValue((v) => v + input)
+      if (input) setValue((v) => v + cellText(input))
     },
     { isActive: true },
   )
@@ -1133,8 +1029,8 @@ function DomainInput({ onSubmit, onCancel }: { onSubmit: (domain: string) => voi
         <Text color="cyan" bold>
           domain{'> '}
         </Text>
-        {value}
-        <Text inverse> </Text>
+        {textBeforeCursor(value, value.length, Math.max(1, width - 12))}
+        <Text color={brand.orange}>▏</Text>
       </Text>
       <Text dimColor>
         {'  '}e.g. example.com · enter runs{onCancel ? ' · esc back' : ''}
@@ -1147,19 +1043,19 @@ function DomainInput({ onSubmit, onCancel }: { onSubmit: (domain: string) => voi
   )
 }
 
-/** y/n confirm — owns the keys while visible (no prompt underneath). */
 function ConfirmWrapper({ confirm, onCancel, onConfirm }: { confirm: PendingConfirm; onCancel: () => void; onConfirm: () => void }) {
-  useInput((input, key) => {
-    if (input === 'y') {
-      onCancel()
-      onConfirm()
-    }
-    if (input === 'n' || key.escape) onCancel()
-  })
   return (
-    <Text>
-      {'  '}
-      <Text color="yellow">?</Text> {confirm.label} — <Text bold>y</Text>/<Text bold>n</Text>
-    </Text>
+    <Box flexDirection="column">
+      <Text><Text color={brand.orange} bold>◆</Text> {confirm.label}</Text>
+      <SelectMenu
+        requireEnter
+        items={[{ label: 'Cancel', value: 'cancel' }, { label: 'Confirm', value: 'confirm' }]}
+        onEscape={onCancel}
+        onSelect={({ value }) => {
+          onCancel()
+          if (value === 'confirm') onConfirm()
+        }}
+      />
+    </Box>
   )
 }

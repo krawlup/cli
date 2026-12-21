@@ -205,7 +205,7 @@ function trustPasses(site: NonNullable<PublicReportPayload['site']> | null): { p
 
 export function PublicReportBlock({ domain, report }: { domain: string; report: PublicReportPayload }) {
   const overall = report.overall ?? null
-  const overallScore = overall?.score ?? report.scorecards?.overall?.score ?? report.psi?.performance ?? null
+  const overallScore = overall?.score ?? report.scorecards?.overall?.score ?? null
   const parts = overall?.parts ?? {}
   const issues = Array.isArray(report.issues) ? report.issues : (Array.isArray(report.seoCrawl?.issues) ? (report.seoCrawl!.issues as unknown[]) : [])
   const trust = trustPasses(report.site ?? null)
@@ -239,7 +239,7 @@ export function PublicReportBlock({ domain, report }: { domain: string; report: 
 
       <Section title="Axes">
         {(['performance', 'aeo', 'conversion'] as const).map((axis) => {
-          const v = (parts as Record<string, number | null | undefined>)[axis]
+          const v = (parts as Record<string, number | null | undefined>)[axis] ?? (axis === 'performance' ? report.psi?.performance : null)
           return (
             <Text key={axis}>
               {'  '}

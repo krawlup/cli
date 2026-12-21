@@ -8,8 +8,9 @@
  */
 import { Box, Text } from 'ink'
 import React from 'react'
-import type { CruxFactorWire, PublicReportPayload } from '../api/public-scan.js'
-import { blockedAgents, fmtClsValue, fmtMs, humanizeId, mobileEvidenceLines, tri, vitalsEntries, absShotUrl, pickFirstEditAuditId, type TriValue } from '../lib/report-format.js'
+import { fieldVitals, formatFieldVitals } from '../lib/crux.js'
+import type { PublicReportPayload } from '../api/public-scan.js'
+import { blockedAgents, fmtMs, humanizeId, mobileEvidenceLines, tri, vitalsEntries, absShotUrl, pickFirstEditAuditId, type TriValue } from '../lib/report-format.js'
 import { shortDate } from '../lib/format.js'
 import { scoreColor, severityTone } from '../lib/score.js'
 import { Score, Section } from './components.js'
@@ -297,22 +298,11 @@ export function AuthorityRows({ dr, dr4, opr }: { dr: DrWire | null | undefined;
   )
 }
 
-/** One CrUX side's factors — moved here so both surfaces quote field data
- *  identically. */
-function cruxFactors(f: CruxFactorWire | null | undefined): string | null {
-  if (!f) return null
-  const bits: string[] = []
-  if (f.lcpP75Ms != null) bits.push(`LCP ${(f.lcpP75Ms / 1000).toFixed(1)}s`)
-  if (f.inpP75Ms != null) bits.push(`INP ${Math.round(f.inpP75Ms)}ms`)
-  if (f.cls100 != null) bits.push(`CLS ${fmtClsValue(f.cls100)}`)
-  return bits.join(' · ') || null
-}
-
 export function CruxRows({ crux }: { crux: CruxWire | null | undefined }) {
-  if (!crux?.assessed) return null
+  if (crux?.assessed !== true) return null
   const rows: Array<[string, string]> = []
-  const phone = cruxFactors(crux.phone)
-  const desktop = cruxFactors(crux.desktop)
+  const phone = formatFieldVitals(fieldVitals(crux.phone))
+  const desktop = formatFieldVitals(fieldVitals(crux.desktop))
   if (phone) rows.push(['CrUX phone', phone])
   if (desktop) rows.push(['CrUX desktop', desktop])
   if (!rows.length) {
