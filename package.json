@@ -1,6 +1,6 @@
 {
   "name": "@krawlup/cli",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "description": "Turn krawlup website findings into reviewed, locally verified fixes. Manage products, insights and analytics from the terminal.",
   "license": "MIT",
   "author": "Nowshad Hossain Rahat",
