@@ -1385,14 +1385,20 @@ it('rejects type check success when package inputs change mid-run',async()=>{
   expect(record?.pendingTypeCheck).toHaveLength(64)
   const resumed=dashboard()
   resumed.approve.mockResolvedValue(true)
-  vi.spyOn(resumed.workspace,'runFindingCheck').mockImplementation(async()=>{
+  const runCheck = vi.spyOn(resumed.workspace,'runFindingCheck').mockImplementation(async()=>{
     await writeFile(join(root,'src/package.json'),JSON.stringify({scripts:{typecheck:'node other.js'}}))
     return 'Exit 0\n'
   })
   const render=vi.spyOn(resumed.workspace,'renderRoutes')
   await resumed.app.refresh()
   await resumed.app.command('/verify 1')
-  expect(resumed.output.join(' ')).toContain('Package inputs changed during the type check')
+  if (process.platform === 'linux') {
+    expect(runCheck).toHaveBeenCalledOnce()
+    expect(resumed.output.join(' ')).toContain('Package inputs changed during the type check')
+  } else {
+    expect(runCheck).not.toHaveBeenCalled()
+    expect(resumed.output.join(' ')).toContain('Offline type checks require Linux')
+  }
   expect(render).not.toHaveBeenCalled()
   expect((await store.get(finding))?.pendingTypeCheck).toBe(record?.pendingTypeCheck)
 })

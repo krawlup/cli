@@ -26,6 +26,17 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: '1.4.5'
+      - name: Prepare offline verification tools on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap util-linux
+          # The sandbox deliberately ignores PATH and uses the system Node binary.
+          if ! cmp -s "$(command -v node)" /usr/bin/node; then
+            sudo install -m 0755 "$(command -v node)" /usr/bin/node
+          fi
+          /usr/bin/node --version
+          bwrap --unshare-all --unshare-user --disable-userns --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/node -e "console.log(process.version)"
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run typecheck
       - run: bun run test

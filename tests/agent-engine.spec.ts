@@ -9,6 +9,10 @@ import { complete } from '../src/agent/providers.js'
 import type { Result } from '../src/agent/contracts.js'
 import type { Question } from '../src/agent/questions.js'
 
+vi.mock('node:fs/promises', async importOriginal => ({
+  ...await importOriginal<typeof import('node:fs/promises')>(),
+}))
+
 vi.mock('../src/agent/providers.js', () => ({ complete: vi.fn() }))
 
 const respond = (text: string): Result => ({ text, inputTokens: 20, outputTokens: 10, credits: 1 })
@@ -1349,9 +1353,19 @@ it('does not assume unique route ownership when a directory walk was incomplete'
   await writeFile(join(root,'nuxt.config.ts'),'export default {}')
   const url='https://example.org/contact'
   expect((await settings.workspace.nuxtRouteFiles(url))?.path).toBe('pages/contact.vue')
-  await mkdir(join(root,...Array(6).fill('a'.repeat(180))),{recursive:true})
-  expect(await settings.workspace.nuxtRouteFiles(url)).toBeUndefined()
-  expect(await settings.workspace.search('MissingExample')).toContain('Directory walk incomplete')
+  // Simulate a subtree disappearing between listing and opening it. macOS
+  // rejects the old 1080-character fixture before the walk can even start.
+  await mkdir(join(root,'unavailable'))
+  const fs = await import('node:fs/promises')
+  const open = fs.opendir
+  const spy = vi.spyOn(fs,'opendir').mockImplementation(async (path,options) => {
+    if (path === join(root,'unavailable')) throw new Error('Directory unavailable')
+    return open(path,options)
+  })
+  try {
+    expect(await settings.workspace.nuxtRouteFiles(url)).toBeUndefined()
+    expect(await settings.workspace.search('MissingExample')).toContain('Directory walk incomplete')
+  } finally { spy.mockRestore() }
 })
 
 describe('finding-bound checks', () => {

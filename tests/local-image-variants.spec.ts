@@ -91,7 +91,7 @@ describe('deterministic local assets',()=>{
     } finally {reads.mockRestore()}
     expect(await verifyVariant(workspace,['.'],finding,{...files,[variant.path]:'bad'})).toBe(false)
     expect(await readFile(join(root,'public/photo.png'))).toEqual(original)
-    expect(await sharp(join(root,variant.path)).metadata()).toMatchObject({width:480,height:240,format:'webp'})
+    expect(await sharp(await readFile(join(root,variant.path))).metadata()).toMatchObject({width:480,height:240,format:'webp'})
     await expect(workspace.read(variant.path)).rejects.toThrow('binary data')
     expect(await workspace.undo(approve)).toContain('Undid')
     await expect(readFile(join(root,variant.path))).rejects.toMatchObject({code:'ENOENT'})

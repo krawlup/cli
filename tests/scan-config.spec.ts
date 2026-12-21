@@ -6,13 +6,24 @@
  * mode that leaves the state unknown instead of guessing, and the copy the
  * helpers produce for 0 / 1 / n / beta.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
+const fixtureHome = await vi.hoisted(async () => {
+  const { mkdtemp } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  return mkdtemp(join(tmpdir(), 'krawlup-cli-scan-config-'))
+})
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>()
-  return { ...actual, homedir: () => `${actual.tmpdir()}/krawlup-cli-scan-config-home` }
+  const home = fixtureHome
+  return { ...actual, homedir: () => home }
+})
+afterAll(async () => {
+  const { rm } = await import('node:fs/promises')
+  await rm(fixtureHome, { recursive: true, force: true })
 })
 
 process.env.KRAWLUP_SKIP_DEVICE_FILE = '1'

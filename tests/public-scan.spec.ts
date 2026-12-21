@@ -6,16 +6,27 @@
  * wait semantics (errors end the wait, aborts stop only the waiting, reads
  * that come back pending keep waiting instead of rendering an empty report).
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
 // The session store persists to ~/.krawlup/session.json. Tests must never
 // read or write the developer's real session, so HOME is redirected before
 // the session module initializes.
+const fixtureHome = await vi.hoisted(async () => {
+  const { mkdtemp } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  return mkdtemp(join(tmpdir(), 'krawlup-cli-public-scan-'))
+})
 vi.mock('node:os', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:os')>()
-  return { ...actual, homedir: () => `${actual.tmpdir()}/krawlup-cli-public-scan-home` }
+  const home = fixtureHome
+  return { ...actual, homedir: () => home }
+})
+afterAll(async () => {
+  const { rm } = await import('node:fs/promises')
+  await rm(fixtureHome, { recursive: true, force: true })
 })
 
 process.env.KRAWLUP_SKIP_DEVICE_FILE = '1'

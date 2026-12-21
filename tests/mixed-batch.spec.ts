@@ -42,7 +42,7 @@ beforeEach(async()=>{
   for(const name of ['Navbar','Footer']) await writeFile(join(root,'components/public',name+'.vue'),'<template><img src="/icon.png" class="size-5" alt="" /></template>')
   await sharp({create:{width:500,height:500,channels:3,background:'red'}}).png().toFile(join(root,'public/icon.png'))
   for (const args of [['init','-q'],['add','.'],['commit','-qm','Fixture']])
-    execFileSync('git',['-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=test@example.com',...args],{cwd:root})
+    execFileSync('git',['-c','core.autocrlf=false','-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=test@example.com',...args],{cwd:root})
 })
 afterEach(async()=>{await rm(root,{recursive:true,force:true})})
 
@@ -137,7 +137,7 @@ for (const permissions of ['autonomous','ask-always'] as const) it.each([
   await writeFile(join(root,path),source)
   if (auditId==='robots-txt') await writeFile(join(root,'sitemap.xml'),'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/</loc></url></urlset>')
   for (const args of [['init','-q'],['add','.'],['commit','-qm','Fixture']])
-    execFileSync('git',['-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=test@example.com',...args],{cwd:root})
+    execFileSync('git',['-c','core.autocrlf=false','-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=test@example.com',...args],{cwd:root})
   const workspace = new Workspace(root,['.'])
   const answer = vi.fn(async (prompt,mode,findings,spentCredits=0)=>runAgent(prompt,{
     workspace, project:'test', conversation:newConversation('hosted'), model:{id:'fixture',name:'Fixture',contextWindow:32000,maxOutputTokens:4096,efforts:[]},
@@ -350,7 +350,7 @@ it.each(['abort fix','abort verify','save failure','race fix','race verify','rac
     '  <meta property="og:url" content="https://example.com/">','</head><body><h1>Pets</h1></body></html>'].join('\r\n')
   await writeFile(path,source)
   for(const args of [['init','-q'],['add','.'],['commit','-qm','Fixture']])
-    execFileSync('git',['-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=test@example.com',...args],{cwd:dir})
+    execFileSync('git',['-c','core.autocrlf=false','-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=test@example.com',...args],{cwd:dir})
   const workspace=new Workspace(dir,['.'])
   const audits=action==='duplicates'?['seoCrawl:multiple_title_tags','seoCrawl:multiple_description_tags','seoCrawl:multiple_canonical_tags']:['document-title','meta-description','canonical']
   const findings=audits.map(auditId=>({...base,id:auditId,auditId}))
@@ -588,7 +588,7 @@ it.each([
   const languages=nuxt?'<script setup>useHead({link:[{rel:"canonical",href:"/"}]})</script>':'export const metadata={alternates:{languages:{fr:"https://example.com/fr"}}}'
   if(inherited) await writeFile(layout,languages)
   for(const args of [['init','-q'],['add','.'],['commit','-qm','Fixture']])
-    execFileSync('git',['-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=test@example.com',...args],{cwd:dir})
+    execFileSync('git',['-c','core.autocrlf=false','-c','commit.gpgsign=false','-c','user.name=Fixture','-c','user.email=test@example.com',...args],{cwd:dir})
   const workspace=new Workspace(dir,['.'])
   const ids=['document-title','meta-description',...(path.includes('app/page.')?['canonical']:nuxt?['seoCrawl:missing_canonical']:[])]
   if(scenario==='canonical first') ids.unshift(ids.pop()!)
