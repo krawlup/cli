@@ -28,3 +28,17 @@ it('stops at the configured retry bound without acquiring a busy lease',async()=
   await expect(lockStorage('local',options)).rejects.toBe(busy)
   expect(lock).toHaveBeenCalledTimes(3)
 })
+
+it('bounds Windows lock-directory deletion races without bypassing acquisition', async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  Object.defineProperty(process, 'platform', {value:'win32'})
+  try {
+    const denied = Object.assign(new Error('busy'), {code:'EPERM',syscall:'mkdir',path:'local.lock'})
+    const release = async () => {}
+    vi.mocked(lock).mockRejectedValueOnce(denied).mockResolvedValueOnce(release)
+    expect(await lockStorage('local',options)).toBe(release)
+    vi.mocked(lock).mockReset().mockRejectedValue(denied)
+    await expect(lockStorage('local',options)).rejects.toThrow('EPERM')
+    expect(lock).toHaveBeenCalledTimes(3)
+  } finally { Object.defineProperty(process, 'platform', platform) }
+})

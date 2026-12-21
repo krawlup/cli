@@ -10,7 +10,14 @@ export async function lockStorage(path: string, options: Parameters<typeof lock>
     try {
       return await lock(path, once)
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
+      const {code, syscall, path: target} = error as NodeJS.ErrnoException
+      // Windows can briefly deny mkdir while a released lock directory
+      // is being removed. Never bypass the lease or retry unrelated I/O.
+      if (process.platform === 'win32' && code === 'EPERM' && syscall === 'mkdir' &&
+          target === path + '.lock' && attempt < Math.min(4, policy.retries)) {
+        await wait(Math.min(20 * (attempt + 1), policy.maxTimeout))
+        continue
+      }
       if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM')
         throw new Error('Cannot update local krawlup storage. Check that your account can write to ~/.krawlup (' + code + ').', {cause:error})
       if (code !== 'ELOCKED' || attempt >= policy.retries) throw error
