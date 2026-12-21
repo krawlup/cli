@@ -14,6 +14,34 @@ Link a product to your checkout to review and fix measured website findings. See
 
 Runs on **Node.js** (≥ 22) or **Bun** (≥ 1.2).
 
+## Agent demo
+
+Open `krawlup agent` in a linked project to investigate a finding, plan a fix,
+or apply it and run local checks.
+
+![Agent actions for a selected mobile render-blocking request](https://raw.githubusercontent.com/krawlup/cli/main/assets/agent/actions.png)
+
+<details>
+<summary>See how to go from a website scan to the exact request slowing down a page</summary>
+
+**1. Check the latest scan.** Run `/dashboard` to see scores and priorities.
+This scan of Easy Local Storage Manager groups 97 measurements into 90 issues.
+
+![Website dashboard showing 18 actionable issues and three recommendations](https://raw.githubusercontent.com/krawlup/cli/main/assets/agent/dashboard.png)
+
+**2. Narrow the list.** Run `/issues recommended`, move with ↑ and ↓,
+and press Space to select a finding. Here we picked render-blocking requests.
+
+![Three recommended mobile performance findings with the first selected](https://raw.githubusercontent.com/krawlup/cli/main/assets/agent/selected.png)
+
+**3. Inspect the evidence.** Press → to see the affected page, device and
+stylesheet. Lighthouse estimated a potential saving of 110 ms on mobile.
+Press Enter to see the actions shown above.
+
+![Lighthouse evidence for the stylesheet, estimated savings and steps to verify a change](https://raw.githubusercontent.com/krawlup/cli/main/assets/agent/details.png)
+
+</details>
+
 ## Quick Start (Zero Install)
 
 Run directly with your preferred package runner:
