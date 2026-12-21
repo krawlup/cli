@@ -1,11 +1,15 @@
+import { withStorageLock, syncDirectory } from './sealed-storage.js'
+import { isWebsiteSelector, productSelector } from '../lib/domain.js'
+import { assertPublicText, assertSafeRoot } from './file-policy.js'
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, realpath, opendir, rename, unlink, writeFile } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { lstat, mkdir, open, realpath, opendir, rename, unlink } from 'node:fs/promises'
+import { randomUUID, createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
-import { discoverProject, IgnorePolicy, validatePath } from './workspace.js'
+import { frameworkMarkers } from './literal-routes.js'
+import { checkedPath, discoverProject, IgnorePolicy, validatePath } from './workspace.js'
 
 const configName = 'project.json'
-const maxRoots = 12
+export const MAX_SOURCE_ROOTS = 12
 const maxDocument = 32 * 1024
 export function isProductKey(value: string): boolean {
   if (!value || value.length > 256 || !/^[A-Za-z0-9_]/.test(value) || /[\p{C}\s\\?#]/u.test(value)) return false
@@ -26,6 +30,8 @@ export interface LinkedProject {
 }
 
 export interface OwnedProduct {
+  performance?: number
+  aeoScore?: number
   key: string
   title: string
   domain: string
@@ -51,7 +57,9 @@ async function smallFile(path: string): Promise<string> {
     const data = Buffer.alloc(maxDocument + 1)
     const { bytesRead } = await handle.read(data, 0, data.length, 0)
     if (bytesRead > maxDocument) throw new Error('Project metadata exceeds the size limit.')
-    return data.subarray(0, bytesRead).toString('utf8')
+    const text = data.subarray(0, bytesRead).toString('utf8')
+    assertPublicText(text)
+    return text
   } finally {
     await handle.close()
   }
@@ -59,6 +67,7 @@ async function smallFile(path: string): Promise<string> {
 
 async function projectDirectory(root: string, create = false): Promise<string> {
   const dir = join(root, '.krawlup')
+  assertSafeRoot(root)
   if (await realpath(root) !== root) throw new Error('The project directory changed.')
   if (create) await mkdir(dir, { mode: 0o755 }).catch((error) => {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
@@ -69,7 +78,9 @@ async function projectDirectory(root: string, create = false): Promise<string> {
 }
 
 export async function validateRoots(root: string, roots: string[]): Promise<string[]> {
-  if (!roots.length || roots.length > maxRoots) throw new Error('Select between 1 and 12 source roots.')
+  if (!roots.length || roots.length > MAX_SOURCE_ROOTS) throw new Error('Select between 1 and 12 source roots.')
+  assertSafeRoot(root)
+  if (await realpath(root) !== root) throw new Error('The project directory changed.')
   const uniqueRoots = [...new Set(roots)]
   if (uniqueRoots.includes('.') && uniqueRoots.length > 1) {
     throw new Error('Use . for the entire project or choose specific source roots.')
@@ -79,13 +90,10 @@ export async function validateRoots(root: string, roots: string[]): Promise<stri
   }
   for (const path of uniqueRoots) {
     if (path === '.') continue
-    let current = root
-    for (const part of validatePath(path)) {
-      current = join(current, part)
-      const info = await lstat(current)
-      if (!info.isDirectory() || info.isSymbolicLink()) {
-        throw new Error('Source roots must be real directories inside the project.')
-      }
+    validatePath(path)
+    const info = await checkedPath(root, path).then(lstat).catch(() => null)
+    if (!info?.isDirectory() || info.isSymbolicLink()) {
+      throw new Error('Source roots must be real directories inside the project.')
     }
   }
   return uniqueRoots
@@ -107,25 +115,67 @@ export async function readProject(root: string): Promise<LinkedProject | null> {
   return { version: 1, productKey: data.productKey, roots: await validateRoots(root, data.roots) }
 }
 
-export async function writeProject(root: string, productKey: string, roots: string[]): Promise<LinkedProject> {
+// A second terminal can unlink or relink while a task waits for approval.
+export async function assertCurrentLink(root:string, expected:LinkedProject) {
+  const current = await readProject(root)
+  if (!current || current.productKey !== expected.productKey ||
+      current.roots.length !== expected.roots.length ||
+      current.roots.some((path,i)=>path !== expected.roots[i]))
+    throw new Error('The project link changed. Reopen krawlup agent to use the current website and source roots.')
+}
+
+// Snapshot the entry itself so --replace can repair malformed JSON without
+// reading it. A rename to an identical configuration still invalidates approval.
+export async function linkRevision(root: string): Promise<string | null> {
+  try {
+    const dir = await projectDirectory(root)
+    const info = await lstat(join(dir,configName), { bigint: true })
+    return [info.dev,info.ino,info.ctimeNs,info.mtimeNs,info.size].join(':')
+  } catch (error) {
+    if (missing(error)) return null
+    throw error
+  }
+}
+
+async function checkRevision(root: string, expected: string | null) {
+  if (await linkRevision(root) !== expected)
+    throw new Error('The project link changed in another terminal. Check krawlup project and try again.')
+}
+
+export async function writeProject(root: string, productKey: string, roots: string[], expected?: string | null): Promise<LinkedProject> {
   if (!isProductKey(productKey)) throw new Error('The owned product has an invalid key.')
   const data: LinkedProject = { version: 1, productKey, roots: await validateRoots(root, roots) }
   const dir = await projectDirectory(root, true)
-  const temp = join(dir, '.project-' + randomUUID())
-  try {
-    await writeFile(temp, JSON.stringify(data, null, 2) + '\n', { mode: 0o644, flag: 'wx' })
-    if (await projectDirectory(root) !== dir) throw new Error('The project directory changed.')
-    await rename(temp, join(dir, configName))
-  } finally {
-    await unlink(temp).catch(() => {})
-  }
-  return data
+  const path = join(dir,configName)
+  return withStorageLock(path, async assertHeld => {
+    const temp = join(dir, '.project-' + randomUUID())
+    try {
+      const file = await open(temp,'wx',0o644)
+      try {
+        await file.writeFile(JSON.stringify(data, null, 2) + '\n')
+        await file.sync()
+      } finally { await file.close() }
+      if (await projectDirectory(root) !== dir) throw new Error('The project directory changed.')
+      if (expected !== undefined) await checkRevision(root,expected)
+      assertHeld()
+      await rename(temp,path)
+      await syncDirectory(dir)
+    } finally { await unlink(temp).catch(() => {}) }
+    return data
+  })
 }
 
-export async function unlinkProject(root: string): Promise<boolean> {
-  return projectDirectory(root).then((dir) => unlink(join(dir, configName))).then(() => true, (error) => {
-    if (missing(error)) return false
-    throw error
+export async function unlinkProject(root: string, expected?: string | null): Promise<boolean> {
+  const revision = expected === undefined ? await linkRevision(root) : expected
+  if (revision === null) return false
+  const dir = await projectDirectory(root)
+  const path = join(dir,configName)
+  return withStorageLock(path, async assertHeld => {
+    await checkRevision(root,revision)
+    assertHeld()
+    await unlink(path)
+    await syncDirectory(dir)
+    return true
   })
 }
 
@@ -136,7 +186,11 @@ export async function linkedRoot(directory?: string): Promise<string> {
   const within = relative(boundary, start)
   if (!isAbsolute(within) && within !== '..' && !within.startsWith('..' + sep)) {
     for (let dir = start; ; dir = dirname(dir)) {
-      if (await lstat(join(dir, '.krawlup', configName)).then(() => true, () => false)) return dir
+      const link = await projectDirectory(dir).then((path) => lstat(join(path, configName))).catch((error) => {
+        if (missing(error)) return null
+        throw error
+      })
+      if (link) return dir
       if (dir === boundary) break
     }
   }
@@ -153,23 +207,55 @@ export function websiteDomain(value: string): string {
   }
 }
 
-const markers: ReadonlyArray<[string, string]> = [
-  ['next', 'Next.js'], ['nuxt', 'Nuxt'], ['astro', 'Astro'], ['@sveltejs/kit', 'SvelteKit'],
-  ['@remix-run/react', 'Remix'], ['@angular/core', 'Angular'], ['gatsby', 'Gatsby'], ['vite', 'Vite'],
-  ['react', 'React'], ['vue', 'Vue'], ['svelte', 'Svelte'], ['eleventy', 'Eleventy'], ['@11ty/eleventy', 'Eleventy'],
-]
 const staticMarkers: ReadonlyArray<[string, string]> = [
-  ['index.html', 'Static HTML'], ['_config.yml', 'Jekyll'], ['hugo.toml', 'Hugo'], ['mkdocs.yml', 'MkDocs'], ['wp-config.php', 'WordPress'],
+  ['index.html', 'Static HTML'], ['_config.yml', 'Jekyll'], ['hugo.toml', 'Hugo'], ['mkdocs.yml', 'MkDocs'], ['wp-blog-header.php', 'WordPress'],
 ]
 
+export async function listSourceDirectories(root: string): Promise<string[]> {
+  assertSafeRoot(root)
+  if (await realpath(root) !== root) throw new Error('The project directory changed.')
+  const policy = new IgnorePolicy(root)
+  const directories: string[] = []
+  const handle = await opendir(root)
+  for await (const entry of handle) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue
+    try { validatePath(entry.name) }
+    catch { continue }
+    if (!await policy.isIgnored(entry.name, true)) directories.push(entry.name)
+  }
+  return directories.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+}
+
+// Keep only the derived hints. Never cache manifests or directory permissions.
+type FrameworkHint = { name?: string; homepage?: string; framework?: string }
+const frameworkHints = new Map<string, FrameworkHint>()
+function frameworkHint(source: string): FrameworkHint {
+  const id = createHash('sha256').update(source).digest('hex')
+  const previous = frameworkHints.get(id)
+  if (previous) return structuredClone(previous)
+  const pkg = JSON.parse(source) ?? {}
+  const deps = { ...pkg.devDependencies, ...pkg.dependencies }
+  const hint = {
+    name: typeof pkg.name === 'string' ? pkg.name.slice(0, 500) : undefined,
+    homepage: typeof pkg.homepage === 'string' ? pkg.homepage.slice(0, 500) : undefined,
+    framework: frameworkMarkers.find(([dependency]) => Object.hasOwn(deps, dependency))?.[1],
+  }
+  if (frameworkHints.size >= 128) frameworkHints.delete(frameworkHints.keys().next().value!)
+  frameworkHints.set(id, hint)
+  return structuredClone(hint)
+}
+
 export async function discoverFrameworks(root: string): Promise<DetectedRoot[]> {
+  assertSafeRoot(root)
+  if (await realpath(root) !== root) throw new Error('The project directory changed.')
   const detected: DetectedRoot[] = []
   const queue = ['.']
   const policy = new IgnorePolicy(root)
   let inspectedEntries = 0
   for (let index = 0; index < queue.length && index < 64 && inspectedEntries < 512; index++) {
     const path = queue[index]
-    const dir = join(root, path)
+    const dir = path === '.' ? root : await checkedPath(root, path).catch(() => null)
+    if (!dir) continue
     const entries = []
     const handle = await opendir(dir).catch(() => null)
     if (!handle) continue
@@ -184,13 +270,12 @@ export async function discoverFrameworks(root: string): Promise<DetectedRoot[]> 
       const name = path === '.' ? entry.name : path + '/' + entry.name
       if (!await policy.isIgnored(name)) files.add(entry.name)
     }
-    let manifest: { name?: unknown; homepage?: unknown; dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> } = {}
+    let manifest: FrameworkHint = {}
     if (files.has('package.json')) {
-      try { manifest = JSON.parse(await smallFile(join(dir, 'package.json'))) ?? {} }
+      try { manifest = frameworkHint(await smallFile(join(dir, 'package.json'))) }
       catch { /* A malformed manifest is not a framework signal. */ }
     }
-    const deps = { ...manifest.devDependencies, ...manifest.dependencies }
-    const framework = markers.find(([dependency]) => Object.hasOwn(deps, dependency))?.[1]
+    const framework = manifest.framework
       ?? staticMarkers.find(([file]) => files.has(file))?.[1]
       ?? (files.has('package.json') ? 'Node.js' : undefined)
     if (framework) {
@@ -224,12 +309,16 @@ export function suggestProducts(products: OwnedProduct[], directory: string, fra
   return [...products].sort((left, right) => score(right) - score(left))
 }
 
+export function productLabel(product: OwnedProduct): string {
+  return product.key.includes('/') ? product.key : product.domain || product.key
+}
+
 export function findOwnedProduct(products: OwnedProduct[], selector: string): OwnedProduct {
-  const query = selector.trim().toLowerCase()
-  const key = products.find((product) => product.key.toLowerCase() === query)
+  const query = productSelector(selector)
+  const key = products.find(product => product.key === query)
   if (key) return key
-  const exact = products.filter((product) => product.title.toLowerCase() === query ||
-    (product.domain && product.domain === websiteDomain(query)))
+  const exact = isWebsiteSelector(selector) ? [] :
+    products.filter(product => product.title.toLowerCase() === selector.trim().toLowerCase())
   if (exact.length === 1) return exact[0]
   throw new Error(exact.length ? 'Multiple owned products match. Use the exact product key.' : 'No owned product matches. Run krawlup init to choose from your products.')
 }
